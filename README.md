@@ -9,7 +9,7 @@ compaction 的整文件重写还会抹掉对方条目（上游 `#8300`）。
 | 消费者 | 怎么用 |
 |---|---|
 | pi 扩展 `extensions/session-lock.ts` | `session_start` 认领（paseo 托管则推迟到 `input`）；`input`/`user_bash` 在有冲突时拦下；空闲时响应让锁请求；`/session-lock`、`/session-lock-release` |
-| 进程外服务（如 `~/src/pi-hub-suite/pi-hub`） | `import { claim, peek, release } from "…/pi-session-lock/core.mjs"`，attach 前 `peek` 判冲突，占住时 `claim({writerPid})` |
+| 进程外服务（如 `~/pi-hub-suite/pi-hub`） | `import { claim, peek, release } from "…/pi-session-lock/core.mjs"`，attach 前 `peek` 判冲突，占住时 `claim({writerPid})` |
 
 锁位置：`<agentDir>/session-locks/<sha256(realpath(session))>.lock/owner.json`
 
