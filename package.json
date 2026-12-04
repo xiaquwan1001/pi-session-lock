@@ -1,6 +1,6 @@
 {
   "name": "pi-session-lock",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "One writer per pi session: a shared advisory lock (agent-side extension + server-side callers use the same core).",
   "type": "module",

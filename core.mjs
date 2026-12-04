@@ -17,6 +17,10 @@
  *
  * `owner.pid` 记录的是**实际写盘进程**。对 pi 进程即自身；对代管子进程的 hub 则
  * 是那个 pi 子进程 —— 否则 hub 被 SIGKILL 后锁会被判死回收，而孤儿 pi 还在写。
+ *
+ * paseo 兼容（2026-12-04）：paseo daemon 给每个 agent 常驻一个 pi 子进程（空闲也活着），
+ * 照「启动即持锁」会永久占住会话。所以 paseo 托管的进程按轮持锁（`idleYield`），
+ * 空转的一方看到 `yield-request.json` 就主动让锁，见下面 requestYield/readYieldRequest。
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -81,6 +85,38 @@ export function identity() {
   return g[IDENTITY];
 }
 
+/**
+ * paseo 托管识别（纯函数）：daemon 直接 spawn 的 pi 子进程带 PASEO_AGENT_ID。
+ * 只认「父进程命令行含 paseo」的那种 —— agent 内部用 bash 起 pi 会继承同一变量。
+ * @param {Record<string,string|undefined>} env
+ * @param {string} parentCmdline
+ * @returns {{agentId:string,label:string}|null}
+ */
+export function detectPaseo(env, parentCmdline) {
+  const agentId = (env?.PASEO_AGENT_ID ?? "").trim();
+  if (!agentId) return null;
+  if (!/paseo/i.test(parentCmdline ?? "")) return null;
+  return { agentId, label: `paseo:${agentId.slice(0, 8)}` };
+}
+
+/** 本进程是否被 paseo daemon 托管；是则返回 {agentId,label}。 */
+export function paseoManaged(env = process.env, ppid = process.ppid) {
+  let parentCmdline = "";
+  try {
+    parentCmdline = fs.readFileSync(`/proc/${ppid}/cmdline`, "utf8").replaceAll("\0", " ").trim();
+  } catch {
+    return null;
+  }
+  return detectPaseo(env, parentCmdline);
+}
+
+/** 持锁者的一句话描述，供冲突提示复用。 */
+export function describeOwner(owner) {
+  const source = owner?.source ?? "unknown";
+  const who = source === "pi-session-lock" ? "另一个 pi 进程" : source;
+  return `${who}（pid ${owner?.pid ?? "?"}${owner?.idleYield ? "，空闲时会让锁" : ""}）`;
+}
+
 export function lockDirFor(sessionFile, opts = {}) {
   const canonical = (() => {
     try {
@@ -117,8 +153,9 @@ export function classify(owner) {
  * 认领锁（mkdir 的 O_EXCL 语义给出原子 claim）。死锁自动回收后重试。
  *
  * @param {string} sessionFile
- * @param {{agentDir?:string, writerPid?:number, source?:string}} [opts]
+ * @param {{agentDir?:string, writerPid?:number, source?:string, idleYield?:boolean}} [opts]
  *   writerPid = 实际写盘进程（hub 传 pi 子进程 pid；pi 扩展不传，默认自身）
+ *   idleYield = 持锁方会在空闲时让锁（paseo 托管的 pi 子进程）
  * @returns {{ok:boolean, state:"owned"|"conflict"|"unknown"|"off", dir:string|null, reason:string, owner?:any}}
  */
 export function claim(sessionFile, opts = {}) {
@@ -136,6 +173,7 @@ export function claim(sessionFile, opts = {}) {
         pid: writer,
         startTicks: readStartTicks(writer),
         source: opts.source ?? "pi-session-lock",
+        ...(opts.idleYield ? { idleYield: true } : {}),
         sessionFile,
         acquiredAt: new Date().toISOString(),
       };
@@ -159,7 +197,7 @@ export function claim(sessionFile, opts = {}) {
         dir,
         reason: verdict.reason,
         owner,
-        warning: `另一个活进程正在用这个会话（${verdict.reason}${owner.source ? `, ${owner.source}` : ""}，${owner.sessionFile ?? "?"}）`,
+        warning: `另一个活进程正在用这个会话（${verdict.reason}, ${owner.source || "pi-session-lock"}${owner.idleYield ? "，它空闲时会自动让锁" : ""}, ${owner.sessionFile ?? "?"}）`,
       };
     }
     // dead → 回收后重试
@@ -191,6 +229,72 @@ export function release(dir) {
   try {
     const owner = readOwner(dir);
     if (owner && owner.instanceId === identity().instanceId) fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* best effort */
+  }
+}
+// ---- 让锁请求（idle yield） -------------------------------------------------
+// 场景：长驻但空闲的持有者（TUI 窗口 / paseo agent）挡着另一个真正要写盘的一方。
+// 要锁的一方只在**已被判冲突**时写 <lock>/yield-request.json；持有者空闲时看到
+// 一个仍然活着的请求就 release，下次真正输入时再认领。请求自带 TTL，过期/发起者
+// 已死即视为无效，不会把一个空转的持有者永久赶走。
+
+const YIELD_FILE = "yield-request.json";
+const YIELD_TTL_MS = 120_000;
+
+/** 向持有者请求让锁；dir 是冲突那一侧返回的 lock 目录。 */
+export function requestYield(dir, requester = {}) {
+  if (!dir) return false;
+  try {
+    const me = identity();
+    fs.writeFileSync(
+      path.join(dir, YIELD_FILE),
+      `${JSON.stringify(
+        {
+          at: new Date().toISOString(),
+          pid: me.pid,
+          host: HOST,
+          bootId: me.bootId,
+          startTicks: me.startTicks,
+          source: requester.source ?? "pi",
+          sessionFile: requester.sessionFile ?? null,
+        },
+        null,
+        2,
+      )}\n`,
+      { mode: 0o600 },
+    );
+    return true;
+  } catch {
+    return false; // 写不进去就只是不让锁，不影响主流程
+  }
+}
+
+/** 读让锁请求；过期 / 跨主机 / 发起者已死都当作没有（顺手清掉）。 */
+export function readYieldRequest(dir) {
+  if (!dir) return null;
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(path.join(dir, YIELD_FILE), "utf8"));
+  } catch {
+    return null;
+  }
+  const at = Date.parse(raw?.at ?? "");
+  if (!Number.isFinite(at) || Date.now() - at > YIELD_TTL_MS) {
+    clearYieldRequest(dir);
+    return null;
+  }
+  if (raw.host === HOST && raw.bootId === readBootId() && typeof raw.pid === "number" && !isAlive(raw.pid)) {
+    clearYieldRequest(dir);
+    return null;
+  }
+  return raw;
+}
+
+export function clearYieldRequest(dir) {
+  if (!dir) return;
+  try {
+    fs.rmSync(path.join(dir, YIELD_FILE), { force: true });
   } catch {
     /* best effort */
   }
