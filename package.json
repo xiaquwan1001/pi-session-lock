@@ -1,0 +1,17 @@
+{
+  "name": "pi-session-lock",
+  "version": "0.2.0",
+  "private": true,
+  "description": "One writer per pi session: a shared advisory lock (agent-side extension + server-side callers use the same core).",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22.19" },
+  "files": ["core.mjs", "extensions", "README.md"],
+  "exports": {
+    ".": "./core.mjs",
+    "./core": "./core.mjs"
+  },
+  "pi": {
+    "extensions": ["./extensions/session-lock.ts"]
+  }
+}
