@@ -2,7 +2,7 @@
  * session lock core —— 同一个 session .jsonl 只允许一个写者（advisory，本地 Linux）。
  *
  * 这是**唯一实现**：pi 侧的扩展（extensions/session-lock.ts）与进程外的调用方
- * （如 ~/src/pi-hub 的 HTTP hub）都 import 这个文件，判定口径只有一份。
+ * （如 ~/src/pi-hub-suite/pi-hub 的 HTTP hub）都 import 这个文件，判定口径只有一份。
  *
  * 锁位置：<agentDir>/session-locks/<sha256(realpath(session))>.lock/{owner.json}
  *

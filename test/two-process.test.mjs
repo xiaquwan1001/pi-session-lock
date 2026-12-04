@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 两进程互斥：A 先占住会话（prompt → started），B 对同一会话的输入必须被拦（handled）。
-// 这是「扩展 × 扩展」方向；hub × 扩展 的方向见 ~/src/pi-hub/test/interop-desktop-lock.mjs。
+// 这是「扩展 × 扩展」方向；hub × 扩展 的方向见 ~/src/pi-hub-suite/pi-hub/test/interop-desktop-lock.mjs。
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
