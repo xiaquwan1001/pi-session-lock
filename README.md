@@ -4,6 +4,10 @@
 `~/.pi/agent/sessions/**/*.jsonl` 会各按内存里的旧 leafId 追加，长出一棵两叉树；
 compaction 的整文件重写还会抹掉对方条目（上游 `#8300`）。
 
+![session-lock](docs/demo.png)
+
+*实机截图：`/session-lock` —— 当前持有者（pid）与锁文件路径。*
+
 本插件提供**一份**实现（`core.mjs`），两个消费者共用：
 
 | 消费者 | 怎么用 |
