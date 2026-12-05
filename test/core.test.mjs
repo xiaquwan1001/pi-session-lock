@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { claim, classify, clearYieldRequest, describeActivity, describeOwner, detectPaseo, lockDirFor, peek, readOwner, readPresence, readYieldRequest, release, requestYield, waitForRelease } from "../core.mjs";
+import { CORE_API_VERSION, claim, classify, clearYieldRequest, describeActivity, describeOwner, detectPaseo, lockDirFor, mailboxRoot, peek, readOwner, readPresence, readYieldRequest, release, requestYield, waitForRelease } from "../core.mjs";
 
 let failures = 0;
 const test = (name, fn) => {
@@ -254,6 +254,70 @@ await asyncTest("waitForRelease: 禁用时直接 off", async () => {
   const res = await waitForRelease(sessionFile, { ...opts, timeoutMs: 100, pollMs: 50 });
   assert.equal(res.state, "off");
   delete process.env.PI_SESSION_LOCK;
+});
+
+
+// ---- 契约 D1：信箱根只有一个解析口径（与 pi-mailbox:mailboxRoot 同式） --------------
+// 2026-12-05 审计 §1.1：读方固定 home，写方各自认自己的覆盖名 ⇒ 设了覆盖名就「发了没反应」。
+// 锁的冲突提示与只读跟随都靠这份名册判忙闲，所以这里必须与读方同一口径。
+
+const withEnv = (patch, fn) => {
+  const saved = new Map(Object.keys(patch).map((k) => [k, process.env[k]]));
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+};
+
+test("mailboxRoot：PI_MAILBOX_DIR > 旧别名 > <home>/.pi/agent/mailbox", () => {
+  const home = path.join(os.homedir(), ".pi", "agent", "mailbox");
+  assert.equal(mailboxRoot({}), home, "默认仍是 home（不跟 PI_CODING_AGENT_DIR，不迁移数据）");
+  assert.equal(mailboxRoot({ PI_CODING_AGENT_DIR: "/tmp/agent-dir" }), home, "PI_CODING_AGENT_DIR 不参与");
+  assert.equal(mailboxRoot({ PI_AUTO_MAILBOX_DIR: "/tmp/a" }), "/tmp/a", "旧名 pi-auto 可读");
+  assert.equal(mailboxRoot({ PI_WECHAT_MAILBOX: "/tmp/w" }), "/tmp/w", "旧名 wechat 可读");
+  assert.equal(
+    mailboxRoot({ PI_MAILBOX_DIR: "/tmp/1", PI_AUTO_MAILBOX_DIR: "/tmp/2", PI_WECHAT_MAILBOX: "/tmp/3" }),
+    "/tmp/1",
+    "正式名优先",
+  );
+  assert.equal(mailboxRoot({ PI_MAILBOX_DIR: "   ", PI_AUTO_MAILBOX_DIR: "/tmp/a" }), "/tmp/a", "空串等于没设");
+  // `~` 前缀必须展开（与 Python `os.path.expanduser` 同式），否则同一个变量两侧落点不同
+  assert.equal(mailboxRoot({ PI_MAILBOX_DIR: "~/mbox" }), path.join(os.homedir(), "mbox"));
+  assert.equal(mailboxRoot({ PI_MAILBOX_DIR: "~someone/mbox" }), "~someone/mbox", "~user 形式不支持，原样返回");
+});
+
+test("CORE_API_VERSION：外部消费方（pi-hub）判兼容用的冻结版本", () => {
+  assert.equal(CORE_API_VERSION, 1);
+});
+
+test("readPresence 认旧别名；PI_MAILBOX_DIR 设了就只认它", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-session-lock-mailbox-"));
+  fs.mkdirSync(path.join(dir, "presence"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "presence", `${process.pid}.json`),
+    JSON.stringify({ pid: process.pid, cwd: "/x", heartbeatAt: new Date().toISOString(), contractVersion: 1 }),
+  );
+  try {
+    withEnv({ PI_MAILBOX_DIR: undefined, PI_WECHAT_MAILBOX: undefined, PI_AUTO_MAILBOX_DIR: dir }, () => {
+      assert.equal(readPresence(process.pid)?.pid, process.pid, "只设 PI_AUTO_MAILBOX_DIR 也能读到名册");
+    });
+    // 正式名设成空目录 ⇒ 读不到（证明优先级，别名不再被读）
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), "pi-session-lock-mailbox-empty-"));
+    withEnv({ PI_MAILBOX_DIR: empty, PI_AUTO_MAILBOX_DIR: dir }, () => {
+      assert.equal(readPresence(process.pid), null);
+    });
+    fs.rmSync(empty, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 fs.rmSync(root, { recursive: true, force: true });

@@ -31,6 +31,34 @@ import crypto from "node:crypto";
 
 const HOST = os.hostname();
 
+/** 对外消费方的兼容版本（pi-hub 等进程外调用方 import 本文件；README 列为冻结面）。 */
+export const CORE_API_VERSION = 1;
+
+/**
+ * `~` / `~/x` 展开成 `<home>/x`（与 `bin/mailbox-send` 的 `os.path.expanduser` 同式；`~user` 不支持，原样返回）。
+ * 不展开的话 `PI_MAILBOX_DIR=~/mbox` 在本仓是字面量目录 `<cwd>/~/mbox`，与读方算的不是一个地方。
+ */
+function expandHomeTilde(p) {
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+/**
+ * 信箱根（契约 D1，与 pi-mailbox 的 `mailboxRoot()` 同式）：
+ *   `PI_MAILBOX_DIR` > 旧名 `PI_AUTO_MAILBOX_DIR` > `PI_WECHAT_MAILBOX` > `<home>/.pi/agent/mailbox`
+ * 旧名只作只读别名；默认**不跟** `PI_CODING_AGENT_DIR` —— 读方 pi-mailbox 就固定在 home，
+ * 跟了反而读不到名册（这正是 2026-12-05 审计里「一设就静默不投」的成因）。
+ */
+export function mailboxRoot(env = process.env) {
+  return expandHomeTilde(
+    env.PI_MAILBOX_DIR?.trim() ||
+      env.PI_AUTO_MAILBOX_DIR?.trim() ||
+      env.PI_WECHAT_MAILBOX?.trim() ||
+      path.join(os.homedir(), ".pi", "agent", "mailbox"),
+  );
+}
+
 export function resolveAgentDir(explicit) {
   return explicit || process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
 }
@@ -311,13 +339,11 @@ const PRESENCE_STALE_MS = 90_000;
 
 /**
  * 读 pi-mailbox 的在线名册条目（只读）；没有/坏掉返回 null。
- * 注意：pi-mailbox 固定用 `~/.pi/agent/mailbox`（不跟 PI_CODING_AGENT_DIR），
- * 所以这里默认也走 home，避免自定义 agentDir 时读不到名册。
+ * 目录根走 `mailboxRoot()`（`PI_MAILBOX_DIR` 优先，旧名作别名；默认 home）。
  */
 export function readPresence(pid, opts = {}) {
   if (!Number.isFinite(pid)) return null;
-  const mailboxDir =
-    opts.mailboxDir ?? process.env.PI_MAILBOX_DIR ?? path.join(os.homedir(), ".pi", "agent", "mailbox");
+  const mailboxDir = opts.mailboxDir ?? mailboxRoot();
   try {
     return JSON.parse(fs.readFileSync(path.join(mailboxDir, "presence", `${pid}.json`), "utf8"));
   } catch {

@@ -1,6 +1,6 @@
 {
   "name": "pi-session-lock",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "One writer per pi session, softened: on conflict request a yield, then auto-fork instead of blocking; plus a read-only follow viewer that forwards input via pi-mailbox.",
   "keywords": [
     "pi",

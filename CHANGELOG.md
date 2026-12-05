@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 — 2026-12-05
+
+- 新增导出 `CORE_API_VERSION = 1`：给 pi-hub 等进程外消费者的兼容契约（README 列为冻结面）。
+- 新增导出 `mailboxRoot(env)`（`core.mjs`）：信箱根的解析口径与 pi-mailbox 的 `mailboxRoot()` 同式 ——
+  `PI_MAILBOX_DIR` > 旧名 `PI_AUTO_MAILBOX_DIR` / `PI_WECHAT_MAILBOX` > `<home>/.pi/agent/mailbox`。
+  `core.mjs:readPresence` / `describeActivity` 与 `follow.mjs:readPresence` / `sendToMailbox` 都改走它，
+  不再各写一份 `PI_MAILBOX_DIR ?? home`（旧别名此前被静默忽略）。默认仍不跟 `PI_CODING_AGENT_DIR`。
+  取值里的 `~/…` 前缀也会展开（与 `bin/mailbox-send` 的 `os.path.expanduser` 同式，`~user` 不支持），
+  否则 `PI_MAILBOX_DIR=~/mbox` 在本仓是字面量 `<cwd>/~/mbox`，读不到 pi-mailbox 写的名册。
+
 ## 0.5.0 — 2026-12-05
 
 冲突处理从「拦输入」改成「把选择权交给发起方」，并新增只读跟随通道。语义上这是一次**削弱**：

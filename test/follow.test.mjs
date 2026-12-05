@@ -159,6 +159,46 @@ test("mailbox：心跳过期/pid 已死时拒绝", () => {
   assert.match(dead.reason, /已经不在/);
 });
 
+
+// 契约 D1：sendToMailbox 的目录根与 pi-mailbox 同式（PI_MAILBOX_DIR > 旧别名 > home）。
+// 之前这里只认 PI_MAILBOX_DIR，旧别名（pi-auto / wechat 的覆盖名）被静默忽略 ⇒ 投到没人轮询的目录。
+const withMailboxEnv = (patch, fn) => {
+  const keys = ["PI_MAILBOX_DIR", "PI_AUTO_MAILBOX_DIR", "PI_WECHAT_MAILBOX"];
+  const saved = new Map(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) delete process.env[k];
+  Object.assign(process.env, patch);
+  try {
+    return fn();
+  } finally {
+    for (const k of keys) {
+      const v = saved.get(k);
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+};
+
+test("mailbox：没传 mailboxDir 时环境变量决定根（旧别名也算，PI_MAILBOX_DIR 优先）", () => {
+  const dir = path.join(root, "mailbox-env");
+  fs.mkdirSync(path.join(dir, "presence"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "presence", `${process.pid}.json`),
+    JSON.stringify({ pid: process.pid, heartbeatAt: new Date().toISOString(), busy: false }),
+  );
+  const viaAlias = withMailboxEnv({ PI_WECHAT_MAILBOX: dir }, () => sendToMailbox({ pid: process.pid, text: "走别名" }));
+  assert.equal(viaAlias.ok, true, viaAlias.reason);
+  assert.ok(viaAlias.file.startsWith(path.join(dir, "inbox", String(process.pid))), viaAlias.file);
+
+  // 正式名设成空目录 ⇒ 别名不再被读（负向控制）
+  const empty = path.join(root, "mailbox-empty");
+  fs.mkdirSync(empty, { recursive: true });
+  const shadowed = withMailboxEnv({ PI_MAILBOX_DIR: empty, PI_WECHAT_MAILBOX: dir }, () =>
+    sendToMailbox({ pid: process.pid, text: "x" }),
+  );
+  assert.equal(shadowed.ok, false);
+  assert.match(shadowed.reason, /没有 mailbox 名册/);
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 console.log(failures === 0 ? "FOLLOW: OK" : `FOLLOW: ${failures} FAILURE(S)`);
 process.exit(failures === 0 ? 0 : 1);

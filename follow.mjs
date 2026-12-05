@@ -14,8 +14,9 @@
  *   - 只渲染当前分支（最后一条的 parentId 链），不渲染旁支；不还原 compaction 投影。
  */
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+// 信箱根的解析口径只有一份（core.mjs 的 mailboxRoot：PI_MAILBOX_DIR 优先，旧名作别名，默认 home）
+import { mailboxRoot } from "./core.mjs";
 
 /** 名册心跳超过这个时间视为僵尸（与 mailbox-send 的默认 --stale 一致）。 */
 export const PRESENCE_STALE_MS = 90_000;
@@ -222,8 +223,8 @@ function firstLine(text) {
   return line.length > 160 ? `${line.slice(0, 157)}…` : line;
 }
 
-/** 读 pi-mailbox 名册（只读）。 */
-export function readPresence(pid, mailboxDir = process.env.PI_MAILBOX_DIR ?? path.join(os.homedir(), ".pi", "agent", "mailbox")) {
+/** 读 pi-mailbox 名册（只读）；目录根与 core.mjs 同一解析（`mailboxRoot()`）。 */
+export function readPresence(pid, mailboxDir = mailboxRoot()) {
   if (!Number.isFinite(pid)) return null;
   try {
     return JSON.parse(fs.readFileSync(path.join(mailboxDir, "presence", `${pid}.json`), "utf8"));
@@ -243,7 +244,7 @@ export function sendToMailbox(opts) {
   const text = String(opts.text ?? "").trim();
   if (!Number.isFinite(pid)) return { ok: false, reason: "没有持有者 pid" };
   if (!text) return { ok: false, reason: "空消息" };
-  const mailboxDir = opts.mailboxDir ?? process.env.PI_MAILBOX_DIR ?? path.join(os.homedir(), ".pi", "agent", "mailbox");
+  const mailboxDir = opts.mailboxDir ?? mailboxRoot();
   const presence = readPresence(pid, mailboxDir);
   if (!presence) return { ok: false, reason: `pid ${pid} 没有 mailbox 名册（可能不是交互会话）` };
   const now = opts.now ?? Date.now();

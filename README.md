@@ -24,6 +24,37 @@ compaction 的整文件重写还会抹掉对方条目（上游 `#8300`）。
 | 只读跟随 `bin/session-follow` + `follow.mjs` | 不持锁、不写会话文件地渲染对方当前分支；输入经 pi-mailbox 投给持有者 |
 | 进程外服务（如 `~/pi-hub-suite/pi-hub`） | `import { claim, peek, release, waitForRelease, describeActivity } from "…/pi-session-lock/core.mjs"`，attach 前 `peek` 判冲突，占住时 `claim({writerPid})`，冲突时可 `waitForRelease` 后 fork |
 
+## 冻结面（外部消费者的 API 契约，`CORE_API_VERSION = 1`）
+
+`core.mjs` 不只是一个实现细节：pi-hub 之类**进程外消费者直接 import 它**（不是通过扩展）。
+所以下面这五项 + 版本常量是**冻结面**（2026-12-05 审计 §4 要求把它写下来）：
+
+```js
+import { CORE_API_VERSION, claim, peek, release, waitForRelease, describeActivity } from "…/pi-session-lock/core.mjs";
+```
+
+| 导出 | 契约（返回形状 = 代码实测，见 LANE-L5.md「冻结面逐项核对记录」） |
+|---|---|
+| `CORE_API_VERSION` | `number`，当前 **1**。外部消费者可 `assert(CORE_API_VERSION === 1)` 再使用；不匹配就自己降级（不要去猜算法） |
+| `claim(sessionFile, opts)` | `{ ok: boolean, state: "owned"\|"conflict"\|"unknown"\|"off", dir: string\|null, reason: string, owner?: Owner }`，冲突时额外带 `warning: string`（可直接当提示文案）；`unknown` 一律 fail-open |
+| `peek(sessionFile, opts)` | 只读判定，不写盘，返回 `{ state: "off"\|"none"\|"unknown"\|"self"\|"live"\|"dead", dir: string\|null, owner: Owner\|null, reason: string }` |
+| `release(dir)` | 按 `instanceId` 只释放自己的锁，不碰别人的；返回 `void`（`undefined`，不要拿返回值判成败，要判就再 `peek` 一次） |
+| `waitForRelease(sessionFile, opts)` | `await` 到对方释放或超时，返回**最后一次 `claim` 的结果**（同 `claim` 的形状：`{ ok, state, dir, reason, owner? }`）；超时不是异常 |
+| `describeActivity(owner)` | 读 pi-mailbox 名册判忙闲，返回 `{ mailbox: boolean, fresh: boolean, busy: boolean, label: string }`：`mailbox`=名册里有该 pid、`fresh`=心跳 ≤90s、`busy`=对方正在跑、`label`=可直接展示的中/英文案；名册缺失退化为 `{mailbox:false, …, label:"进程存活（未注册 mailbox）"}` |
+
+**`describeActivity` 的返回形状属于冻结面的一部分**：`{ mailbox, fresh, busy, label }` ——
+**只增字段、不改名**（尤其不要把它改成 `{ state: … }` 那种枚举：索引不存在的 `state` 字段是 `undefined`，
+消费方 `if (state === "online-busy")` 会静默走错分支）。本仓自己的消费者
+（`extensions/session-lock.ts:363`）用的就是 `busy` / `mailbox` 这一套。
+
+**语义：只增不改。** 加新导出、加可选参数、加返回对象字段 —— 不升版本；
+删/改名/改签名/改已有字段含义 —— 必须先 `CORE_API_VERSION += 1`，并在 CHANGELOG 写明迁移。
+`owner.json` 里的 `v: 1` 是**文件格式**版本，与本常量（**import API** 版本）是两回事，分开演进。
+
+范围提醒：本 README 其余章节里的 **fork / 只读跟随 / paseo 让锁**是 **0.5.0** 的能力面
+（`extensions/session-lock.ts`、`follow.mjs`、`bin/session-follow` 的行为，需要 TUI/命令/环境配合），
+**不在 `core.mjs` 冻结面内**，可以随策略调整；上面五项才是其他仓 import 的部分。
+
 锁位置：`<agentDir>/session-locks/<sha256(realpath(session))>.lock/owner.json`
 
 ```json
