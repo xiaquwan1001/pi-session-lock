@@ -1,7 +1,7 @@
 {
   "name": "pi-session-lock",
-  "version": "0.3.1",
-  "description": "One writer per pi session: a shared advisory lock (agent-side extension + server-side callers use the same core).",
+  "version": "0.5.0",
+  "description": "One writer per pi session, softened: on conflict request a yield, then auto-fork instead of blocking; plus a read-only follow viewer that forwards input via pi-mailbox.",
   "keywords": [
     "pi",
     "pi-extension",
@@ -16,6 +16,9 @@
     "node": ">=22.19"
   },
   "type": "module",
+  "scripts": {
+    "test": "node test/core.test.mjs && node test/follow.test.mjs && node test/paseo.test.mjs && node test/yield.test.mjs && node test/takeover.test.mjs && node test/ask.test.mjs && node test/fork.test.mjs && node test/two-process.test.mjs"
+  },
   "repository": {
     "type": "git",
     "url": "git+ssh://git@github.com/xiaquwan1001/pi-session-lock.git"
@@ -26,8 +29,11 @@
   },
   "files": [
     "core.mjs",
+    "follow.mjs",
     "extensions",
-    "README.md"
+    "bin",
+    "README.md",
+    "CHANGELOG.md"
   ],
   "exports": {
     ".": "./core.mjs",
@@ -37,5 +43,20 @@
     "extensions": [
       "./extensions/session-lock.ts"
     ]
+  },
+  "bin": {
+    "pi-session-follow": "./bin/session-follow"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    }
   }
 }

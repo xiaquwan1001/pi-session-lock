@@ -11,7 +11,11 @@ const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-session-lock-2proc-"));
 const sessionId = randomUUID();
 
 const start = () => {
-  const child = spawn("pi", ["--mode", "rpc", "--session-id", sessionId], { cwd });
+  const child = spawn("pi", ["--mode", "rpc", "--session-id", sessionId], {
+    cwd,
+    // 这个用例专门验老语义的逃生阀：PI_SESSION_LOCK_CONFLICT=block 时直接拦输入、不 fork。
+    env: { ...process.env, PI_SESSION_LOCK_CONFLICT: "block" },
+  });
   const state = { child, buf: "", dispositions: [], notes: [] };
   child.stdout.on("data", (chunk) => {
     state.buf += chunk.toString("utf8");
