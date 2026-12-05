@@ -9,7 +9,9 @@
  * 设计取舍（宁可少管，不可锁死自己）：
  *   1. 只在 session_start 之后「认领」锁，绝不阻止启动 —— 启动前 pi 仍会写
  *      model/thinking 元数据（核心层才能根治）。
- *   2. 只拦「人的动作」：input 与 user_bash。不拦工具、不拦退出。
+ *   2. 只拦/缓「人的动作」：input 与 user_bash。不拦工具、不拦退出。
+ *      （2026-12-05 起 pi 扩展默认不硬拦：请求让锁 → 等待 → 对方仍活动就 fork，见 README；
+ *        这里仍只提供「谁持有」的判定，策略在调用方。）
  *   3. 只有**能证明**另一个活进程持锁时才判冲突；owner 残缺 / 跨主机 / 读不到
  *      /proc 一律 fail-open —— 避免把用户锁在自己的会话外面。
  *   4. 证明 owner 已死（ESRCH，或 boot_id / starttime 对不上 = PID 被复用）自动回收。
@@ -297,5 +299,72 @@ export function clearYieldRequest(dir) {
     fs.rmSync(path.join(dir, YIELD_FILE), { force: true });
   } catch {
     /* best effort */
+  }
+}
+
+// ---- 削弱语义用到的辅助（冲突时先请求让锁、再决定是否 fork） -----------------
+// 2026-12-05：paseo / pi-hub / 多个 TUI 同时打开同一会话时，「直接拦输入」太硬。
+// 现在的默认策略是：先警告 + 请求让锁，等一小段时间；对方仍在活动就 fork 一份新会话
+// （历史完整保留）继续，而不是把人挡在会话外面。下面只放与策略无关的共用读数。
+
+const PRESENCE_STALE_MS = 90_000;
+
+/**
+ * 读 pi-mailbox 的在线名册条目（只读）；没有/坏掉返回 null。
+ * 注意：pi-mailbox 固定用 `~/.pi/agent/mailbox`（不跟 PI_CODING_AGENT_DIR），
+ * 所以这里默认也走 home，避免自定义 agentDir 时读不到名册。
+ */
+export function readPresence(pid, opts = {}) {
+  if (!Number.isFinite(pid)) return null;
+  const mailboxDir =
+    opts.mailboxDir ?? process.env.PI_MAILBOX_DIR ?? path.join(os.homedir(), ".pi", "agent", "mailbox");
+  try {
+    return JSON.parse(fs.readFileSync(path.join(mailboxDir, "presence", `${pid}.json`), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 持锁者现在到底在不在干活（给冲突提示/自动 fork 的判断用）。
+ * 名册心跳新且 busy=true 才算「正在跑」；名册缺失时退化为「进程存活」。
+ * @returns {{mailbox:boolean, fresh:boolean, busy:boolean, label:string}}
+ */
+export function describeActivity(owner, now = Date.now(), opts = {}) {
+  const presence = readPresence(owner?.pid, opts);
+  if (presence) {
+    const at = Date.parse(presence.heartbeatAt ?? "");
+    const fresh = Number.isFinite(at) && now - at < PRESENCE_STALE_MS;
+    if (fresh) {
+      const busy = Boolean(presence.busy);
+      return { mailbox: true, fresh, busy, label: busy ? "在线且正在跑" : "在线但空闲" };
+    }
+    return { mailbox: true, fresh: false, busy: false, label: "名册心跳已过期" };
+  }
+  return { mailbox: false, fresh: false, busy: false, label: "进程存活（未注册 mailbox）" };
+}
+
+/**
+ * 「先请求让锁，等对方空闲让出」的共用实现（扩展、pi-hub 等进程外调用方都可以用）。
+ * 返回最后一次 claim 的结果；调用方据此决定继续等待、fork 还是报冲突。
+ *
+ * @param {string} sessionFile
+ * @param {{agentDir?:string, source?:string, idleYield?:boolean, timeoutMs?:number, pollMs?:number, onTick?:(result:any)=>void}} [opts]
+ */
+export async function waitForRelease(sessionFile, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 6000;
+  const pollMs = opts.pollMs ?? 1200;
+  const dir = lockDirFor(sessionFile, opts);
+  requestYield(dir, { source: opts.source ?? "pi", sessionFile });
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const result = claim(sessionFile, { source: opts.source, idleYield: opts.idleYield, agentDir: opts.agentDir });
+    opts.onTick?.(result);
+    if (result.ok || result.state === "off") {
+      clearYieldRequest(result.dir);
+      return result;
+    }
+    if (Date.now() >= deadline) return result;
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
 }

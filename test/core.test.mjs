@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { claim, classify, clearYieldRequest, describeOwner, detectPaseo, lockDirFor, peek, readOwner, readYieldRequest, release, requestYield } from "../core.mjs";
+import { claim, classify, clearYieldRequest, describeActivity, describeOwner, detectPaseo, lockDirFor, peek, readOwner, readPresence, readYieldRequest, release, requestYield, waitForRelease } from "../core.mjs";
 
 let failures = 0;
 const test = (name, fn) => {
@@ -190,6 +190,70 @@ test("yield request from a dead requester is ignored", () => {
   );
   assert.equal(readYieldRequest(res.dir), null);
   release(res.dir);
+});
+
+// ---- 削弱语义辅助（震荡/等待/活动判定） -------------------------------------
+
+const agentDir2 = path.join(root, "agent2");
+const mailboxDir2 = path.join(root, "mailbox2");
+const presenceDir = path.join(mailboxDir2, "presence");
+fs.mkdirSync(presenceDir, { recursive: true });
+
+test("describeActivity: 名册忙 / 闲 / 心跳过期 / 缺失", () => {
+  const file = path.join(presenceDir, `${process.pid}.json`);
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, heartbeatAt: new Date().toISOString(), busy: true }));
+  assert.equal(describeActivity({ pid: process.pid }, Date.now(), { mailboxDir: mailboxDir2 }).busy, true);
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, heartbeatAt: new Date().toISOString(), busy: false }));
+  const idle = describeActivity({ pid: process.pid }, Date.now(), { mailboxDir: mailboxDir2 });
+  assert.equal(idle.busy, false);
+  assert.match(idle.label, /空闲/);
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, heartbeatAt: new Date(Date.now() - 10 * 60_000).toISOString(), busy: true }));
+  const stale = describeActivity({ pid: process.pid }, Date.now(), { mailboxDir: mailboxDir2 });
+  assert.equal(stale.fresh, false);
+  assert.match(stale.label, /过期/);
+  assert.equal(readPresence(999999, { mailboxDir: mailboxDir2 }), null);
+  const absent = describeActivity({ pid: 999999 }, Date.now(), { mailboxDir: mailboxDir2 });
+  assert.equal(absent.mailbox, false);
+  assert.match(absent.label, /未注册/);
+});
+
+// waitForRelease 是异步的：单独跑
+const asyncTest = async (name, fn) => {
+  try {
+    await fn();
+    console.log(`PASS ${name}`);
+  } catch (err) {
+    failures++;
+    console.log(`FAIL ${name} — ${err.message}`);
+  }
+};
+
+await asyncTest("waitForRelease: 活着的持有者不让锁 → 超时返回 conflict，并留下让锁请求", async () => {
+  const dir = lockDirFor(sessionFile, opts);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(`${dir}/owner.json`, JSON.stringify(foreignOwner(1)));
+  const t0 = Date.now();
+  const res = await waitForRelease(sessionFile, { ...opts, source: "test", timeoutMs: 300, pollMs: 100 });
+  assert.equal(res.state, "conflict");
+  assert.ok(Date.now() - t0 >= 250, "应该等满超时");
+  assert.ok(fs.existsSync(`${dir}/yield-request.json`), "应该写了让锁请求");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await asyncTest("waitForRelease: 持有者已死 → 立刻回收并认领", async () => {
+  const dir = lockDirFor(sessionFile, opts);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(`${dir}/owner.json`, JSON.stringify(foreignOwner(999999)));
+  const res = await waitForRelease(sessionFile, { ...opts, source: "test", timeoutMs: 300, pollMs: 100 });
+  assert.equal(res.state, "owned");
+  release(res.dir);
+});
+
+await asyncTest("waitForRelease: 禁用时直接 off", async () => {
+  process.env.PI_SESSION_LOCK = "off";
+  const res = await waitForRelease(sessionFile, { ...opts, timeoutMs: 100, pollMs: 50 });
+  assert.equal(res.state, "off");
+  delete process.env.PI_SESSION_LOCK;
 });
 
 fs.rmSync(root, { recursive: true, force: true });

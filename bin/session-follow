@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# 只读跟随另一个进程正在用的会话（不持锁、不写任何会话文件）。
+#
+# 起一个 `--no-session` 的 pi 窗口（内存会话，不落盘），立刻执行 /session-lock-follow：
+#   - 转录按 1s 增量渲染（compaction 原地重写也能识别）；
+#   - 在这个窗口里输入的话走 pi-mailbox 投给持有者进程（等同在对方窗口里敲一句）；
+#   - 对方没有 mailbox 名册（pi -p / 无 UI）时只能看，不能转输。
+#
+# 用法：session-follow <session-id|session-file>
+# 退出：Esc。
+set -euo pipefail
+
+target="${1:-}"
+if [[ -z "$target" ]]; then
+  echo "用法: session-follow <session-id|session-file>" >&2
+  exit 2
+fi
+
+exec pi --no-session "/session-lock-follow ${target}"
