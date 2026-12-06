@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.1 — 2026-12-06
+
+主题：**吸收 pi-session-fork 的重放逻辑，退役独立 `/fork-session`**。
+
+- 新增 `lib/fork.mjs`：`forkSessionWithReplay(ctx, { leafId, carry, contentFor, deliverAs, notify })`
+  从 `pi-session-fork` 0.1.0 原样搬入（JSDoc 契约与返回值不变：`{ok, cancelled?, reason?, error?, replayed?}`；
+  单条重放失败不影响 fork，取消/异常不向外抛）。
+- `extensions/session-lock.ts` 改为 `import { forkSessionWithReplay } from "../lib/fork.mjs"`；
+  `/session-lock-fork`（含 `--auto`）行为不变。
+- 去掉 `pi-session-fork` 依赖（及本地 `node_modules/pi-session-fork` 软链）；`files` 加入 `lib`。
+- `test/fork.test.mjs` 改为注入假 `ctx.fork` 的单测（7 项，不起真实会话）；原端到端自动 fork
+  用例移到 `test/auto-fork.test.mjs`（`npm test` 仍覆盖）。
+- 独立 `/fork-session` 命令随 `pi-session-fork` 退役，等价能力用 pi 原生 `/clone`
+  （`ctx.fork` position `"at"`）。
+
 ## 0.7.0 — 2026-12-06
 
 主题：**只留锁 + 孤儿锁回收；只读跟随 / fork 拆成独立包**。

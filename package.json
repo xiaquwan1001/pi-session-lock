@@ -1,7 +1,7 @@
 {
   "name": "pi-session-lock",
-  "version": "0.7.0",
-  "description": "One writer per pi session (advisory) with dead-lock recycling and per-instance release; conflict policy composes pi-session-follow (read-only follow) and pi-session-fork (fork) as libraries.",
+  "version": "0.7.1",
+  "description": "One writer per pi session (advisory) with dead-lock recycling and per-instance release; conflict policy composes pi-session-follow (read-only follow) and a bundled fork + replay helper (lib/fork.mjs).",
   "keywords": [
     "pi",
     "pi-extension",
@@ -29,6 +29,7 @@
   },
   "files": [
     "core.mjs",
+    "lib",
     "extensions",
     "README.md",
     "CHANGELOG.md"
@@ -55,7 +56,6 @@
     }
   },
   "dependencies": {
-    "pi-session-follow": "^0.1.0",
-    "pi-session-fork": "^0.1.0"
+    "pi-session-follow": "^0.1.0"
   }
 }

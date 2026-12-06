@@ -1,6 +1,7 @@
 /**
  * session-lock（pi 侧适配层）—— 逻辑全在 ../core.mjs，与进程外调用方共用一份实现。
- * 只读跟随（读取/浮层）在 pi-session-follow，fork 在 pi-session-fork；
+ * 只读跟随（读取/浮层）在 pi-session-follow；fork + 重放在本包 ./lib/fork.mjs
+ * （pi 原生 /clone 已覆盖独立 /fork-session，pi-session-fork 0.1.0 退役后并入）；
  * 本文件只保留「单写者锁 + 冲突策略」。
  *
  * 这里只做：把 pi 的 extension 钩子接到 core 的 claim/peek/release 上。
@@ -57,7 +58,7 @@ import {
 import { createFollowOverlay } from "pi-session-follow/overlay";
 import { findPresenceBySession, sendToMailbox } from "pi-session-follow/mailbox";
 import { resolveFollowTarget } from "pi-session-follow/target";
-import { forkSessionWithReplay } from "pi-session-fork/fork";
+import { forkSessionWithReplay } from "../lib/fork.mjs";
 
 const PASEO = paseoManaged();
 const PASEO_SOURCE = PASEO?.label ?? "pi-session-lock";

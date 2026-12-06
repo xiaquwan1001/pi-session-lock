@@ -1,144 +1,121 @@
 #!/usr/bin/env node
-// 削弱语义端到端：会话被 A 占着时，B 进入不再「一直拦输入」：
-//   请求让锁（yield-request）→ 等 PI_SESSION_LOCK_GRACE_MS → A 仍在活动（空闲也活着）→ 自动 fork。
-// 断言：B 拿到的是**另一个**会话文件、原会话仍归 A、fork 文件带 parentSession 且历史完整。
-//
-// 为了不花模型调用，会话文件是手写的两条消息（user + assistant）；fork 只读文件、不需要模型。
-import { spawn } from "node:child_process";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { randomUUID } from "node:crypto";
-import { lockDirFor, peek, readOwner } from "../core.mjs";
+// forkSessionWithReplay 单测（lib/fork.mjs）：注入假 ctx.fork，不起真实会话。
+// 覆盖：正常 fork / 带 carry 重放 / 单条重放失败仍 ok / cancelled / ctx.fork 抛异常。
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { forkSessionWithReplay } from "../lib/fork.mjs";
 
-const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
-const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-session-lock-fork-"));
-const sessionId = randomUUID();
-const encoded = `--${cwd.replace(/^\//, "").replaceAll("/", "-")}--`;
-const sessionDir = path.join(agentDir, "sessions", encoded);
-fs.mkdirSync(sessionDir, { recursive: true });
-
-const sessionFile = path.join(sessionDir, `2026-12-05T00-00-00-000Z_${sessionId}.jsonl`);
-const header = { type: "session", version: 3, id: sessionId, timestamp: "2026-12-05T00:00:00.000Z", cwd };
-const entries = [
-  { type: "message", id: "aaaa0001", parentId: null, timestamp: "2026-12-05T00:00:01.000Z", message: { role: "user", content: "原始会话的第一句（要保留）", timestamp: 1764892801000 } },
-  { type: "message", id: "aaaa0002", parentId: "aaaa0001", timestamp: "2026-12-05T00:00:02.000Z", message: { role: "assistant", content: [{ type: "text", text: "原始会话的回复（要保留）" }], api: "test", provider: "test", model: "test", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 1764892802000 } },
-];
-fs.writeFileSync(sessionFile, `${[header, ...entries].map((item) => JSON.stringify(item)).join("\n")}\n`);
-
-let failures = 0;
-const check = (name, ok, detail = "") => {
-  if (!ok) failures++;
-  console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` — ${detail}` : ""}`);
+/**
+ * 假 ctx：记录 ctx.fork(leafId, {position, withSession}) 调用；
+ * 正常路径下先把 fresh 交给 withSession，再返回 {cancelled}。
+ * `sendUserMessage` 对 failOn 里的文本抛错，用来验「单条失败不影响 fork」。
+ */
+const fakeCtx = ({ cancelled = false, throwError = null, failOn = [] } = {}) => {
+  const calls = { fork: [], sent: [], notifies: [] };
+  const ctx = {
+    calls,
+    async fork(leafId, opts) {
+      calls.fork.push({ leafId, position: opts.position });
+      if (throwError) throw throwError;
+      if (cancelled) return { cancelled: true };
+      const fresh = {
+        ui: {
+          notify: (text) => calls.notifies.push(text),
+        },
+        async sendUserMessage(content, options) {
+          const text =
+            typeof content === "string"
+              ? content
+              : Array.isArray(content)
+                ? content.find((part) => part?.type === "text")?.text
+                : undefined;
+          if (failOn.includes(text)) throw new Error(`send failed: ${text}`);
+          calls.sent.push({ content, options });
+        },
+      };
+      await opts.withSession(fresh);
+      return { cancelled: false };
+    },
+  };
+  return ctx;
 };
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const start = () => {
-  const state = { child: null, buf: "", notes: [], responses: new Map() };
-  state.child = spawn("pi", ["--mode", "rpc", "--session-id", sessionId], {
-    cwd,
-    stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, PI_SESSION_LOCK_CONFLICT: "fork", PI_SESSION_LOCK_GRACE_MS: "700" },
+test("没有 leaf：不调用 ctx.fork，返回 no-leaf", async () => {
+  const ctx = fakeCtx();
+  const result = await forkSessionWithReplay(ctx, { leafId: null });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "no-leaf");
+  assert.equal(result.replayed, undefined);
+  assert.deepEqual(ctx.calls.fork, []);
+});
+
+test("正常 fork：position=at 复制该 leaf，无重放也不提示", async () => {
+  const ctx = fakeCtx();
+  const result = await forkSessionWithReplay(ctx, { leafId: "leaf-1" });
+  assert.deepEqual(result, { ok: true, replayed: 0 });
+  assert.deepEqual(ctx.calls.fork, [{ leafId: "leaf-1", position: "at" }]);
+  assert.deepEqual(ctx.calls.sent, []);
+  assert.deepEqual(ctx.calls.notifies, []);
+});
+
+test("带 carry：按到达顺序以 followUp 重放，图片拼在文本后，并提示条数", async () => {
+  const ctx = fakeCtx();
+  const result = await forkSessionWithReplay(ctx, {
+    leafId: "leaf-2",
+    carry: [
+      { text: "第一句", images: [] },
+      { text: "第二句", images: [{ type: "image", data: "x" }] },
+    ],
   });
-  state.child.stdout.on("data", (chunk) => {
-    state.buf += chunk.toString("utf8");
-    let index;
-    while ((index = state.buf.indexOf("\n")) >= 0) {
-      const line = state.buf.slice(0, index);
-      state.buf = state.buf.slice(index + 1);
-      let record;
-      try {
-        record = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (record.type === "extension_ui_request" && record.method === "notify") state.notes.push(record.message ?? "");
-      if (record.type === "response") state.responses.set(record.command, record);
-    }
+  assert.deepEqual(result, { ok: true, replayed: 2 });
+  assert.equal(ctx.calls.sent.length, 2);
+  assert.equal(ctx.calls.sent[0].content, "第一句");
+  assert.deepEqual(ctx.calls.sent[1].content, [
+    { type: "text", text: "第二句" },
+    { type: "image", data: "x" },
+  ]);
+  assert.ok(ctx.calls.sent.every((entry) => entry.options.deliverAs === "followUp"));
+  assert.deepEqual(ctx.calls.notifies, ["🔀 已把 2 条被拦下的消息重放到新会话。"]);
+});
+
+test("deliverAs / contentFor / notify 可由调用方覆盖", async () => {
+  const ctx = fakeCtx();
+  const result = await forkSessionWithReplay(ctx, {
+    leafId: "leaf-3",
+    carry: [{ text: "hi" }],
+    contentFor: (item) => ({ wrapped: item.text }),
+    deliverAs: "steer",
+    notify: false,
   });
-  return state;
-};
-const request = (state, payload) => state.child.stdin.write(`${JSON.stringify(payload)}\n`);
-const getState = async (state) => {
-  request(state, { id: `s-${Date.now()}`, type: "get_state" });
-  for (let i = 0; i < 50; i += 1) {
-    if (state.responses.has("get_state")) break;
-    await wait(200);
-  }
-  return state.responses.get("get_state")?.data ?? null;
-};
-const stop = (state) => {
-  try {
-    state.child.kill("SIGTERM");
-  } catch {
-    /* ignore */
-  }
-};
+  assert.deepEqual(result, { ok: true, replayed: 1 });
+  assert.deepEqual(ctx.calls.sent[0].content, { wrapped: "hi" });
+  assert.equal(ctx.calls.sent[0].options.deliverAs, "steer");
+  assert.deepEqual(ctx.calls.notifies, []);
+});
 
-const a = start();
-await wait(6000);
-const aState = await getState(a);
-const aFile = aState?.sessionFile ?? null;
-const ownsBy = (file, pid) => {
-  const glance = file ? peek(file) : null;
-  return glance?.state === "live" && glance.owner?.pid === pid;
-};
-check("A 启动后持有原会话的锁", ownsBy(aFile, a.child.pid), `file=${aFile}`);
+test("单条重放失败：fork 仍 ok，replayed 只计成功条数", async () => {
+  const ctx = fakeCtx({ failOn: ["第二句"] });
+  const result = await forkSessionWithReplay(ctx, {
+    leafId: "leaf-4",
+    carry: [{ text: "第一句" }, { text: "第二句" }, { text: "第三句" }],
+  });
+  assert.deepEqual(result, { ok: true, replayed: 2 });
+  assert.deepEqual(
+    ctx.calls.sent.map((entry) => entry.content),
+    ["第一句", "第三句"],
+  );
+  assert.deepEqual(ctx.calls.notifies, ["🔀 已把 2 条被拦下的消息重放到新会话。"]);
+});
 
-const b = start();
-await wait(9000);
-const bState = await getState(b);
-const bFile = bState?.sessionFile ?? null;
-const bNotes = b.notes.join("\n");
+test("cancelled：返回结构化 cancelled，不当异常，也不重放", async () => {
+  const ctx = fakeCtx({ cancelled: true });
+  const result = await forkSessionWithReplay(ctx, { leafId: "leaf-5", carry: [{ text: "a" }] });
+  assert.deepEqual(result, { ok: false, cancelled: true, reason: "cancelled", replayed: 0 });
+  assert.deepEqual(ctx.calls.sent, []);
+});
 
-check("B 收到了 fork 告知", /fork/i.test(bNotes), bNotes.split("\n").filter(Boolean).slice(-2).join(" | ") || "no notify");
-check("B 在另一个会话文件里继续", Boolean(aFile) && Boolean(bFile) && bFile !== aFile, `A=${aFile} B=${bFile}`);
-check("A 的原会话仍归 A", ownsBy(aFile, a.child.pid), `file=${aFile}`);
-check("B 持有了 fork 出来的新会话", ownsBy(bFile, b.child.pid), `file=${bFile}`);
-
-const forkLines = bFile && fs.existsSync(bFile) ? fs.readFileSync(bFile, "utf8").trim().split("\n") : [];
-const forkHeader = forkLines.length ? JSON.parse(forkLines[0]) : null;
-check("fork 文件 header 记着 parentSession 指向原会话", Boolean(aFile) && Boolean(forkHeader?.parentSession) && fs.realpathSync(forkHeader.parentSession) === fs.realpathSync(aFile), `parent=${forkHeader?.parentSession}`);
-check(
-  "fork 保留了完整历史",
-  forkLines.some((line) => line.includes("原始会话的第一句")) && forkLines.some((line) => line.includes("原始会话的回复")),
-  `lines=${forkLines.length}`,
-);
-
-// 观测：A 的锁仍在它自己手里（没被 B 抢走）
-if (aFile) {
-  const owner = readOwner(lockDirFor(aFile));
-  check("原锁 owner 仍是 A 的进程", owner?.pid === a.child.pid, `owner=${owner?.pid} A=${a.child.pid}`);
-}
-
-stop(a);
-stop(b);
-await wait(1500);
-
-for (const file of [sessionFile, bFile]) {
-  try {
-    if (file) fs.rmSync(file, { force: true });
-  } catch {
-    /* ignore */
-  }
-}
-try {
-  fs.rmSync(sessionDir, { recursive: true, force: true });
-} catch {
-  /* ignore */
-}
-try {
-  fs.rmSync(cwd, { recursive: true, force: true });
-} catch {
-  /* ignore */
-}
-for (const file of [sessionFile, bFile]) {
-  try {
-    if (file) fs.rmSync(lockDirFor(file), { recursive: true, force: true });
-  } catch {
-    /* ignore */
-  }
-}
-
-console.log(failures === 0 ? "FORK: OK" : `FORK: ${failures} FAILURE(S)`);
-process.exit(failures === 0 ? 0 : 1);
+test("ctx.fork 抛异常：返回结构化 error，不向外抛", async () => {
+  const ctx = fakeCtx({ throwError: new Error("boom") });
+  const result = await forkSessionWithReplay(ctx, { leafId: "leaf-6" });
+  assert.deepEqual(result, { ok: false, error: "boom", reason: "exception", replayed: 0 });
+});

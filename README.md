@@ -5,16 +5,17 @@
 compaction 的整文件重写还会抹掉对方条目（上游 `#8300`）。
 
 本包**只做锁**：认领 / 只读探测 / 释放 / 让锁 / 孤儿回收。冲突时怎么继续（fork 新会话、
-只读跟随）由两个独立包提供，本包按策略组合它们：
+只读跟随）：只读跟随在 `pi-session-follow`，fork + 重放在本包的 `lib/fork.mjs`（从已退役的
+`pi-session-fork` 0.1.0 并入；独立 `/fork-session` 命令由 pi 原生 `/clone` 覆盖）。
 
 | 能力 | 包 | 说明 |
 |---|---|---|
 | **单写者锁**（本包） | `pi-session-lock` | `core.mjs` 唯一实现（pi 扩展 + pi-hub 等进程外消费者共用） |
 | **只读跟随** | `pi-session-follow` | 增量读会话、渲染浮层、经 pi-mailbox 发言；`pi-sub-view` 也复用它的读取面 |
-| **fork 新会话** | `pi-session-fork` | `ctx.fork` + 被拦消息重放的共用实现；独立 `/fork-session` |
+| **fork 新会话** | 本包 `lib/fork.mjs` | `ctx.fork` + 被拦消息重放的共用实现（`forkSessionWithReplay`）；独立 `/fork-session` 已退役，改用原生 `/clone` |
 
-`pi-session-lock` 的扩展保留两个兼容命令（内部调用上面两个包）：
-`/session-lock-follow`、`/session-lock-fork`。
+`pi-session-lock` 的扩展保留两个兼容命令：`/session-lock-follow`（调 `pi-session-follow`）、
+`/session-lock-fork`（调本包 `lib/fork.mjs` + 重放被拦消息）。
 
 ## 锁位置与文件格式
 
@@ -102,7 +103,7 @@ if (probe.state === "live") {
   if (!result.ok) {
     // 对方仍在活动：用 pi --fork <sessionFile> 起一个新的 pi 子进程继续，
     // 或者 SessionManager.forkFrom(sessionFile, cwd) 之后再 attach。
-    // 也可以直接用 pi-session-fork 的 forkSessionWithReplay()。
+    // 也可以直接用 pi-session-lock/lib/fork.mjs 的 forkSessionWithReplay()。
   }
 }
 ```
@@ -162,13 +163,14 @@ node test/paseo.test.mjs       # 假冒 paseo daemon：空闲不持锁 / 认领�
 node test/yield.test.mjs       # 端到端让锁：TUI 空转持锁 → paseo 请求 → TUI 让出 → paseo 重放消息
 node test/takeover.test.mjs    # 端到端「对方让步」分支（policy=fork）：A 空闲让锁 → B 接管原会话（不 fork）
 node test/ask.test.mjs         # 端到端询问弹窗：RPC 回答 select → 选 fork 落新文件 / 选只读跟随留在原会话且不持锁
-node test/fork.test.mjs        # 端到端默认策略：B 进入 A 的会话 → 请求让锁 → 超时 → 自动 fork
+node test/fork.test.mjs        # 单测 forkSessionWithReplay（注入假 ctx.fork）：正常/重放/单条失败/cancel/异常
+node test/auto-fork.test.mjs   # 端到端默认策略：B 进入 A 的会话 → 请求让锁 → 超时 → 自动 fork
 node test/two-process.test.mjs # 真起两个 pi（PI_SESSION_LOCK_CONFLICT=block）：A 占住 → B 的输入被拦
 
 npm test                       # 上面全部（需要 PATH 里有 pi；真起多个 pi，约 1–2 分钟）
 ```
 
-只读跟随 / fork 的重放单测在各自包里：`pi-session-follow/test/*`、`pi-session-fork/test/*`。
+只读跟随的单测在 `pi-session-follow/test/*`；fork + 重放的单测在本包 `test/fork.test.mjs`。
 
 ## 边界
 
@@ -186,8 +188,8 @@ prune 只回收「能证明已死」的锁，活进程里遗留的过期锁（�
 ln -s ~/pi-plugins/pi-session-lock/extensions/session-lock.ts ~/.pi/agent/extensions/session-lock.ts
 # 依赖的库包（本地开发；发布后 npm 会自动装）
 ln -s ../../pi-session-follow ~/pi-plugins/pi-session-lock/node_modules/pi-session-follow
-ln -s ../../pi-session-fork   ~/pi-plugins/pi-session-lock/node_modules/pi-session-fork
+# fork + 重放已在 lib/fork.mjs（不再需要 pi-session-fork 软链）
 ```
 
-（`packages` 里加入本目录也可以；`pi-session-follow` / `pi-session-fork` 是依赖，不需要单独装进
-`packages` —— 单独安装它们则额外得到 `/follow`、`/fork-session` 两个命令。）
+（`packages` 里加入本目录也可以；`pi-session-follow` 是依赖，不需要单独装进 `packages`
+—— 单独安装它则额外得到 `/follow` 命令。fork 请用 pi 原生 `/clone`。）
