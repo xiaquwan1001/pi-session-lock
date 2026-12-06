@@ -10,3 +10,10 @@ jobs:
           node-version: "24"
       - run: npm install --no-audit --no-fund
       - run: npm test
+      # 跨仓契约 gate（真源 pi-mailbox/bin/contract-check.mjs）：本机 ~/pi-plugins 下用兄弟目录做真检查；
+      # CI 是单仓 checkout，没有兄弟目录 ⇒ 打印 SKIP 后放过（77 = 诚实 SKIP，其余非 0 让 CI 红）。
+      - name: cross-repo contract
+        run: |
+          contract=../pi-mailbox/bin/contract-check.mjs
+          if [ ! -f "$contract" ]; then echo "SKIP contract-check: 无兄弟目录 pi-mailbox（单仓 checkout）"; exit 0; fi
+          node "$contract" || [ $? -eq 77 ]
