@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- 新增 `.github/workflows/ci.yml`（install + `npm test`）。
+
 ## 0.7.1 — 2026-12-06
 
 主题：**吸收 pi-session-fork 的重放逻辑，退役独立 `/fork-session`**。
