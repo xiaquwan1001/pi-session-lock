@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `claim()` 的**死锁回收改成 rename 抢占**（审计 §1.3）：`renameSync(dir, <dir>.reclaim.<pid>.<rand>)`
+  同一把死锁只有一个进程能赢，赢家删归档后重新 `mkdir` 写 `owner.json`；输家（rename 失败）进下一轮，
+  3 次上限与 fail-open 语义不变。rename 之后再复核归档里的 owner —— 若抢到的是别人刚建好的**活锁**
+  （readOwner 与 rename 之间的 ABA 窗口）就原样放回，绝不删除。修掉「两个进程同时回收 ⇒ 双方都返回 owned」的窗口。
+  `CORE_API_VERSION` 仍为 1，导出面与 `release`/`CLAIMED` 语义不变。
+- 新增 `test/reclaim-race.test.mjs`：20 轮 × 两个子进程同时 claim 同一把已死锁，每轮断言恰好一个
+  `owned`（另一侧 conflict/unknown）且盘上 owner.json 仍是赢家；阴性对照=活锁两侧都 conflict；
+  另含 ABA 窗口回归（用一次性 `fs.renameSync` 钩子把活锁塞进那个窗口）。
 - e2e 用例（paseo/yield/takeover/ask/two-process）新增 `requirePi` 前置：缺 `pi` 或 `~/.pi/agent/sessions` 时退出 77 诚实 SKIP；`test/run.mjs` 把 77 记为 skipped 而非失败。
 - 新增 `.github/workflows/ci.yml`（install + `npm test`）。
 

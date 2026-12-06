@@ -194,6 +194,54 @@ export function classify(owner) {
 }
 
 /**
+ * 原子接管一把**能证明已死**的锁目录（2026-12-06 审计 §1.3）。
+ *
+ * 旧写法是 `readOwner 判 dead → rmSync(dir, recursive) → 重试 mkdir`：两个进程同时
+ * 回收同一把死锁时，后手会在先手已经 `mkdir + writeFileSync(owner.json)` 之后才执行
+ * 自己的 `rm -rf`，于是先手的新锁被删掉，双方都返回 owned。
+ *
+ * rename 是原子的：`renameSync(dir, <dir>.reclaim.<pid>.<rand>)` 只有在 dir 仍然存在
+ * 时才可能成功，同一把死锁只有一个进程能赢，赢家独占这份目录树的删除权；输家拿到
+ * ENOENT，不删任何东西，直接进下一轮重试。
+ *
+ * rename 之后还要复核归档里的 owner：readOwner 与 rename 之间仍有一个 ABA 窗口
+ *（别的进程可能刚好完成回收并写好自己的**活**锁）。若抢到的不是已死锁，原样 rename
+ * 回原位让出，绝不删除活锁。
+ *
+ * @param {string} dir
+ * @returns {{state:"reclaimed"|"retry"|"stolen", reason:string}}
+ *   reclaimed = 归档已删，调用方下一轮 mkdir 即得；retry = 没抢到/让出，下一轮再看；
+ *   stolen = 抢到的是别人的锁且放不回去（未知态，调用方 fail-open 报 unknown）
+ */
+function takeOverDeadLock(dir) {
+  const archived = `${dir}.reclaim.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+  try {
+    fs.renameSync(dir, archived);
+  } catch (error) {
+    return { state: "retry", reason: `lost takeover race (${error.code ?? error.message})` };
+  }
+  const racer = readOwner(archived);
+  const verdict =
+    racer && typeof racer.pid === "number"
+      ? classify(racer)
+      : { kind: "unknown", reason: "archived lock has no owner.json" };
+  if (verdict.kind !== "dead") {
+    try {
+      fs.renameSync(archived, dir);
+      return { state: "retry", reason: `took over a ${verdict.kind} lock, put it back` };
+    } catch (error) {
+      return { state: "stolen", reason: `took over a ${verdict.kind} lock and could not put it back (${archived}: ${error.code ?? error.message})` };
+    }
+  }
+  try {
+    fs.rmSync(archived, { recursive: true, force: true });
+  } catch {
+    /* 删不掉只是留个垃圾目录：归档名不以 .lock 结尾，peek/prune 都不会认它，不影响接管 */
+  }
+  return { state: "reclaimed", reason: "stale lock reclaimed" };
+}
+
+/**
  * 认领锁（mkdir 的 O_EXCL 语义给出原子 claim）。死锁自动回收后重试。
  *
  * @param {string} sessionFile
@@ -229,6 +277,11 @@ export function claim(sessionFile, opts = {}) {
       if (error.code !== "EEXIST") return { ok: false, state: "unknown", dir, reason: String(error) };
     }
     const owner = readOwner(dir);
+    if (!owner && !fs.existsSync(dir)) {
+      // 目录已被别人 rename 走（回收抢占的输家/被回收方刚被接管）→ 下一轮 mkdir 重新竞争，
+      // 比直接报 unknown 更贴近事实：此刻没人持有这把锁。
+      continue;
+    }
     if (!owner || typeof owner.pid !== "number") {
       return { ok: false, state: "unknown", dir, reason: "owner.json missing or malformed" };
     }
@@ -248,12 +301,9 @@ export function claim(sessionFile, opts = {}) {
         warning: `另一个活进程正在用这个会话（${verdict.reason}, ${owner.source || "pi-session-lock"}${owner.idleYield ? "，它空闲时会自动让锁" : ""}, ${owner.sessionFile ?? "?"}）`,
       };
     }
-    // dead → 回收后重试
-    try {
-      fs.rmSync(dir, { recursive: true, force: true });
-    } catch {
-      return { ok: false, state: "unknown", dir, reason: "stale lock could not be removed" };
-    }
+    // dead → rename 抢占回收，然后（赢家/输家都）进下一轮
+    const takeover = takeOverDeadLock(dir);
+    if (takeover.state === "stolen") return { ok: false, state: "unknown", dir, reason: takeover.reason };
   }
   return { ok: false, state: "unknown", dir, reason: "lock reclaim retried 3x" };
 }

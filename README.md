@@ -41,7 +41,8 @@ compaction 的整文件重写还会抹掉对方条目（上游 `#8300`）。
 2. 只拦/缓「人的动作」：`input`（TUI 打字 / RPC / 手机端 / steer）与 `user_bash`；不拦工具、不拦退出。
 3. 只有**能证明**另一个活进程持锁才判冲突（host + boot_id + pid + starttime），
    跨主机 / owner.json 残缺 / 读不到 `/proc` 一律 fail-open。
-4. 已证死（pid 消失、boot_id 变化、starttime 不匹配=PID 复用）自动回收。
+4. 已证死（pid 消失、boot_id 变化、starttime 不匹配=PID 复用）自动回收；回收是**rename 抢占**
+   （`<dir>.reclaim.<pid>.<rand>` 只有一个进程能赢），不会删掉别人刚建好的活锁。
 5. 策略开关：`PI_SESSION_LOCK_CONFLICT=ask`（默认，弹窗二选一）`| fork`（不问，等让锁后 fork）
    `| follow`（不问，直接只读跟随）`| block`（老语义：冲突直接拦）。`PI_SESSION_LOCK=off` 全关。
 
@@ -159,6 +160,7 @@ B 进入 A 正在用的会话
 ```bash
 node test/core.test.mjs        # 28 项：认领/自认/冲突/死锁回收/PID 复用/跨主机/禁用/paseo/让锁/活动判定/
                                #        owner 绝对路径/releaseClaimed/pruneLocks 分类/maybePrune 限频
+node test/reclaim-race.test.mjs # 并发回收：20 轮 × 两个子进程同时 claim 一把死锁 ⇒ 每轮恰好一个 owned（含活锁阴性对照）
 node test/paseo.test.mjs       # 假冒 paseo daemon：空闲不持锁 / 认领标记 / settle 释放
 node test/yield.test.mjs       # 端到端让锁：TUI 空转持锁 → paseo 请求 → TUI 让出 → paseo 重放消息
 node test/takeover.test.mjs    # 端到端「对方让步」分支（policy=fork）：A 空闲让锁 → B 接管原会话（不 fork）
