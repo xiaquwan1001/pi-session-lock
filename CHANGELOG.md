@@ -24,8 +24,6 @@
 - 新增 `test/reclaim-race.test.mjs`：20 轮 × 两个子进程同时 claim 同一把已死锁，每轮断言恰好一个
   `owned`（另一侧 conflict/unknown）且盘上 owner.json 仍是赢家；阴性对照=活锁两侧都 conflict；
   另含 ABA 窗口回归（用一次性 `fs.renameSync` 钩子把活锁塞进那个窗口）。
-- e2e 用例（paseo/yield/takeover/ask/two-process）新增 `requirePi` 前置：缺 `pi` 或 `~/.pi/agent/sessions` 时退出 77 诚实 SKIP；`test/run.mjs` 把 77 记为 skipped 而非失败。
-- 新增 `.github/workflows/ci.yml`（install + `npm test`）。
 
 ## 0.7.1 — 2026-12-06
 
@@ -41,6 +39,9 @@
   用例移到 `test/auto-fork.test.mjs`（`npm test` 仍覆盖）。
 - 独立 `/fork-session` 命令随 `pi-session-fork` 退役，等价能力用 pi 原生 `/clone`
   （`ctx.fork` position `"at"`）。
+- e2e 用例（paseo/yield/takeover/ask/two-process）新增 `requirePi` 前置：缺 `pi` 或 `~/.pi/agent/sessions` 时退出 77 诚实 SKIP；`test/run.mjs` 把 77 记为 skipped 而非失败。
+- 新增 `.github/workflows/ci.yml`（install + `npm test`）。
+
 
 ## 0.7.0 — 2026-12-06
 
