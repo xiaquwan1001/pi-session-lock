@@ -1,6 +1,7 @@
 /**
  * session-lock（pi 侧适配层）—— 逻辑全在 ../core.mjs，与进程外调用方共用一份实现。
- * 只读跟随的解析/渲染/信箱投递在 ../follow.mjs。
+ * 只读跟随（读取/浮层）在 pi-session-follow，fork 在 pi-session-fork；
+ * 本文件只保留「单写者锁 + 冲突策略」。
  *
  * 这里只做：把 pi 的 extension 钩子接到 core 的 claim/peek/release 上。
  *
@@ -33,7 +34,6 @@ import {
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
-  type EditorTheme,
 } from "@earendil-works/pi-tui";
 import {
   claim,
@@ -43,15 +43,21 @@ import {
   describeOwner,
   enabled,
   lockDirFor,
+  maybePruneLocks,
   paseoManaged,
   peek,
+  pruneLocks,
   readOwner,
   readPresence,
   readYieldRequest,
   release,
+  releaseClaimed,
   requestYield,
 } from "../core.mjs";
-import { activeBranch, readSessionDelta, sendToMailbox, transcriptLines } from "../follow.mjs";
+import { createFollowOverlay } from "pi-session-follow/overlay";
+import { findPresenceBySession, sendToMailbox } from "pi-session-follow/mailbox";
+import { resolveFollowTarget } from "pi-session-follow/target";
+import { forkSessionWithReplay } from "pi-session-fork/fork";
 
 const PASEO = paseoManaged();
 const PASEO_SOURCE = PASEO?.label ?? "pi-session-lock";
@@ -84,7 +90,12 @@ const GRACE_MS = Number(process.env.PI_SESSION_LOCK_GRACE_MS ?? 6000);
 const WAIT_POLL_MS = 1200;
 /** 自动 fork 的兜底：命令没被派发/一直没返回时，多久后解除 forking 标志。 */
 const FORK_WATCHDOG_MS = 15_000;
-const FOLLOW_LINES = Math.max(6, Number(process.env.PI_SESSION_LOCK_FOLLOW_LINES ?? 22));
+// 正文行数：默认跟终端高度走（固定 22 行在大终端里只看得到一小截，在小终端里又溢出）。
+// PI_SESSION_LOCK_FOLLOW_LINES 仍可硬钉一个值（测试/截图用）。
+const FOLLOW_LINES_ENV = Number(process.env.PI_SESSION_LOCK_FOLLOW_LINES ?? 0);
+const FOLLOW_BODY_MARGIN = 9; // 头 3 行 + 分隔 2 行 + 输入框/hint 3–4 行
+// 一段连续工具调用最多留几条（0 = 不折叠）：一回合十几个工具调用时，不折叠会把整页占满。
+const FOLLOW_TOOL_RUN = Number(process.env.PI_SESSION_LOCK_FOLLOW_TOOL_RUN ?? 4);
 const FORK_COMMAND = "/session-lock-fork --auto";
 
 type Held = { dir: string | null; conflict: string | null; unknown: string | null };
@@ -478,7 +489,16 @@ export default function sessionLock(pi: ExtensionAPI) {
     warnedExtensionDrop = false;
     generation += 1;
     dbg("session_start", `reason=${event.reason}`);
-    if (!enabled() || !sessionFile) return;
+    if (!enabled()) return;
+    // 上一个会话实例（/new、/resume、fork、异常重载）可能没来得及 release：
+    // 只释放本 module instance claim 过的锁，保留当前会话那把；顺手回收能证明已死的孤儿锁。
+    const pruned = maybePruneLocks();
+    const dropped = releaseClaimed({ keepDir: sessionFile ? lockDirFor(sessionFile) : null });
+    dbg(
+      "sweep",
+      `pruned=${pruned.removed.length} kept=${pruned.kept} scanned=${pruned.scanned} released=${dropped.released.length}`,
+    );
+    if (!sessionFile) return;
 
     if (event.reason === "fork") {
       // fork 出来的新文件：认领它，并告诉用户刚刚发生了什么
@@ -648,7 +668,7 @@ export default function sessionLock(pi: ExtensionAPI) {
     if (yieldTimer) clearInterval(yieldTimer);
     yieldTimer = null;
     queued = [];
-    release(held.dir);
+    releaseClaimed();
     held = { dir: null, conflict: null, unknown: null };
   });
 
@@ -691,7 +711,22 @@ export default function sessionLock(pi: ExtensionAPI) {
     },
   });
 
+  pi.registerCommand("session-lock-gc", {
+    description: "回收能证明已死/会话文件已消失的孤儿会话锁（不碰活进程的锁）",
+    handler: async (_args, ctx) => {
+      const result = pruneLocks();
+      const lines = result.removed.slice(0, 8).map((item) => `  · ${path.basename(item.dir)} — ${item.reason}`);
+      if (result.removed.length > 8) lines.push(`  … 另有 ${result.removed.length - 8} 个`);
+      warn(
+        ctx,
+        `🔒 扫描 ${result.scanned} 个锁目录，回收 ${result.removed.length} 个，保留 ${result.kept} 个。${lines.length ? `\n${lines.join("\n")}` : ""}`,
+        "info",
+      );
+    },
+  });
+
   // 手动/自动共用的 fork 命令：从当前 leaf 复制一份新会话（history 完整保留）。
+  // context.fork 只在命令上下文可用；事件回调通过 sendUserMessage 派发本命令（见 autoFork）。
   pi.registerCommand("session-lock-fork", {
     description: "把当前会话 fork 成一份新会话继续（原会话留给占用它的进程），并重放被拦下的消息",
     handler: async (args, ctx) => {
@@ -716,42 +751,28 @@ export default function sessionLock(pi: ExtensionAPI) {
       const carry = queued.splice(0).filter((item) => item.deadline > now);
       dbg("fork", `auto=${auto} leaf=${leafId} carry=${carry.length}`);
 
-      let ok = false;
+      let result;
       try {
-        const result = await ctx.fork(leafId, {
-          position: "at",
-          withSession: async (fresh) => {
-            for (const item of carry) {
-              try {
-                await fresh.sendUserMessage(contentFor(item) as never, { deliverAs: "followUp" });
-              } catch {
-                /* 单条失败不影响 fork 本身 */
-              }
-            }
-            if (carry.length) {
-              try {
-                fresh.ui.notify(`🔀 已把 ${carry.length} 条被拦下的消息重放到新会话。`, "info");
-              } catch {
-                /* notify 不是关键路径 */
-              }
-            }
-          },
+        result = await forkSessionWithReplay(ctx, {
+          leafId,
+          carry,
+          contentFor: (item) => contentFor(item as Queued),
+          deliverAs: "followUp",
         });
-        ok = !result.cancelled;
-        if (result.cancelled) {
-          queued = [...carry, ...queued];
-          warn(ctx, "🔀 fork 已取消：本窗口仍在原会话上（冲突时输入会被拦）。", "warning");
-        }
-      } catch (error) {
-        queued = [...carry, ...queued];
-        warn(ctx, `🔀 fork 失败：${String(error)}。退回为拦输入，可以用 /clone 手动复制。`, "error");
       } finally {
         if (auto) forking = false;
         // fork 之后不再要原会话了：把让锁请求撤掉，否则原持有者空闲时会把锁也放掉，
         // 原会话就出现一个「谁都能抢」的空窗（它其实还在被人用）。
         clearYieldRequest(lockDirFor(file));
       }
-      if (!ok) dbg("fork_failed", `auto=${auto}`);
+      if (result.cancelled) {
+        queued = [...carry, ...queued];
+        warn(ctx, "🔀 fork 已取消：本窗口仍在原会话上（冲突时输入会被拦）。", "warning");
+      } else if (!result.ok) {
+        queued = [...carry, ...queued];
+        warn(ctx, `🔀 fork 失败：${result.error ?? result.reason}。退回为拦输入，可以用 /clone 手动复制。`, "error");
+      }
+      if (!result.ok) dbg("fork_failed", `auto=${auto} ${result.reason ?? ""}`);
     },
   });
 
@@ -761,7 +782,11 @@ export default function sessionLock(pi: ExtensionAPI) {
       if (ctx.mode !== "tui") {
         return warn(ctx, "🔭 只读跟随需要 TUI 模式（rpc/print 下没有自定义界面）。", "error");
       }
-      const target = await resolveFollowTarget(args.trim(), ctx);
+      const target = await resolveFollowTarget(args.trim(), {
+        cwd: ctx.cwd,
+        currentSessionFile: ctx.sessionManager.getSessionFile() ?? null,
+        SessionManager,
+      });
       if (!target) return warn(ctx, `🔭 找不到要跟随的会话：${args.trim() || "(当前会话)"}`, "error");
       if (!fs.existsSync(target)) return warn(ctx, `🔭 会话文件不存在：${target}`, "error");
 
@@ -788,231 +813,40 @@ export default function sessionLock(pi: ExtensionAPI) {
     },
   });
 
-  // ---- 只读跟随 -------------------------------------------------------------
-
-  async function resolveFollowTarget(arg: string, ctx: ExtensionContext): Promise<string | null> {
-    if (!arg) return ctx.sessionManager.getSessionFile() ?? null;
-    const looksLikePath = arg.includes("/") || arg.endsWith(".jsonl") || arg.startsWith("~");
-    if (looksLikePath) {
-      const expanded = arg.startsWith("~") ? path.join(process.env.HOME ?? "", arg.slice(1)) : arg;
-      try {
-        return fs.realpathSync(path.resolve(ctx.cwd, expanded));
-      } catch {
-        return path.resolve(ctx.cwd, expanded);
-      }
-    }
-    try {
-      const infos = await SessionManager.listAll();
-      const exact = infos.find((info) => info.id === arg);
-      if (exact) return exact.path;
-      const prefix = infos.filter((info) => info.id.startsWith(arg));
-      if (prefix.length === 1) return prefix[0].path;
-    } catch {
-      /* 列表失败就只认路径 */
-    }
-    return null;
-  }
+  // ---- 只读跟随（读取/渲染实现在 pi-session-follow） --------------------------
 
   async function openFollowScreen(ctx: ExtensionContext, target: string): Promise<void> {
-    const followed = path.basename(target);
-    let stream = { entries: [] as unknown[], size: 0, ino: 0, mtimeMs: 0, reset: true };
-    try {
-      stream = readSessionDelta(target, stream);
-    } catch {
-      /* 读不到就先空着 */
-    }
+    const ownerProvider = (): { pid: number; label: string } | null => {
+      const probe = peek(target);
+      const owner = probe.owner;
+      if (!owner || typeof owner.pid !== "number") {
+        // 锁不常驻的场景（paseo/hub 子进程 idle、pi -p 等）：退回 pi-mailbox 名册找持有者。
+        const hit = findPresenceBySession(target);
+        if (!hit) return null;
+        const beat = Date.parse(hit.presence.heartbeatAt ?? "");
+        const fresh = Number.isFinite(beat) && Date.now() - beat < 90_000;
+        return {
+          pid: hit.pid,
+          label: fresh ? (hit.presence.busy ? "在线且正在跑" : "在线但空闲") : "名册心跳已过期",
+        };
+      }
+      return { pid: owner.pid as number, label: describeActivity(owner).label };
+    };
 
-    await ctx.ui.custom<void>((tui, theme, _keys, done) => {
-      const editorTheme: EditorTheme = {
-        borderColor: (s: string) => theme.fg("accent", s),
-        selectList: {
-          selectedPrefix: (t: string) => theme.fg("accent", t),
-          selectedText: (t: string) => theme.fg("accent", t),
-          description: (t: string) => theme.fg("muted", t),
-          scrollInfo: (t: string) => theme.fg("dim", t),
-          noMatch: (t: string) => theme.fg("warning", t),
+    await ctx.ui.custom(
+      createFollowOverlay({
+        tuiKit: { Editor, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi },
+        sessionFile: target,
+        title: path.basename(target),
+        ownerProvider,
+        intervalMs: 1000,
+        fixedLines: FOLLOW_LINES_ENV,
+        toolRunLimit: FOLLOW_TOOL_RUN,
+        onSubmit: (text, owner) => {
+          const sent = sendToMailbox({ pid: owner.pid as number, text, from: "session-follow" });
+          return sent.ok ? { ok: true, reason: `已转给 pid ${owner.pid}` } : sent;
         },
-      };
-      const editor = new Editor(tui, editorTheme);
-
-      const initial = peek(target);
-      let ownerPid: number | null = initial.owner?.pid ?? null;
-      let activity = initial.owner ? describeActivity(initial.owner) : null;
-      let branch = activeBranch(stream.entries);
-      let scrollBack = 0;
-      let status = ownerPid
-        ? `跟随 pid ${ownerPid}（${activity?.label ?? "?"}）`
-        : "当前没有活进程持锁（可能已关闭）";
-      let cached: { width: number; revision: number; lines: string[] } | null = null;
-      let revision = 0;
-      let closed = false;
-
-      const invalidate = () => {
-        cached = null;
-      };
-      const refresh = () => {
-        const previousSize = stream.size;
-        const next = readSessionDelta(target, stream);
-        stream = next;
-        if (next.reset || next.size !== previousSize) {
-          branch = activeBranch(next.entries);
-          revision += 1;
-          invalidate();
-          tui.requestRender();
-        }
-        const glance = peek(target);
-        const pid = glance.owner?.pid ?? null;
-        if (pid !== ownerPid) {
-          ownerPid = pid;
-          activity = glance.owner ? describeActivity(glance.owner) : null;
-          status = ownerPid
-            ? `跟随 pid ${ownerPid}（${activity?.label ?? "?"}）`
-            : "当前没有活进程持锁（可能已关闭）";
-          invalidate();
-          tui.requestRender();
-        }
-      };
-      const ticker = setInterval(refresh, 1000);
-      ticker.unref?.();
-      const stop = () => {
-        if (closed) return;
-        closed = true;
-        clearInterval(ticker);
-      };
-      const finish = () => {
-        stop();
-        done();
-      };
-
-      editor.onSubmit = (value: string) => {
-        const text = value.trim();
-        editor.setText("");
-        invalidate();
-        if (!text) {
-          tui.requestRender();
-          return;
-        }
-        if (text === "/quit" || text === "/q" || text === "!q") {
-          finish();
-          return;
-        }
-        if (!ownerPid) {
-          status = "✗ 没有持有者：不能转输（本窗口只读）";
-        } else {
-          const sent = sendToMailbox({ pid: ownerPid, text, from: "session-follow" });
-          status = sent.ok ? `✓ ${clock()} 已转给 pid ${ownerPid}` : `✗ ${sent.reason}`;
-        }
-        invalidate();
-        tui.requestRender();
-      };
-
-      const styleOf = (style: string) => {
-        switch (style) {
-          case "user":
-            return { color: "accent", prefix: "❯ " };
-          case "assistant":
-            return { color: "text", prefix: "  " };
-          case "tool":
-            return { color: "muted", prefix: "  " };
-          case "result":
-            return { color: "dim", prefix: "  " };
-          case "meta":
-            return { color: "warning", prefix: "  " };
-          default:
-            return { color: "muted", prefix: "  " };
-        }
-      };
-
-      const transcript = (width: number): string[] => {
-        if (cached && cached.width === width && cached.revision === revision) return cached.lines;
-        const out: string[] = [];
-        for (const item of transcriptLines(branch, { maxEntries: 300 })) {
-          const { color, prefix } = styleOf(item.style);
-          const prefixWidth = visibleWidth(prefix);
-          const bodyWidth = Math.max(1, width - prefixWidth);
-          item.text.split("\n").forEach((raw, index) => {
-            const wrapped = wrapTextWithAnsi(raw, bodyWidth);
-            wrapped.forEach((line, wrappedIndex) => {
-              const lead = index === 0 && wrappedIndex === 0 ? prefix : " ".repeat(prefixWidth);
-              out.push(truncateToWidth(`${lead}${theme.fg(color, line)}`, width));
-            });
-          });
-        }
-        cached = { width, revision, lines: out };
-        return out;
-      };
-
-      const render = (width: number): string[] => {
-        const w = Math.max(1, width);
-        const lines: string[] = [];
-        lines.push(theme.fg("accent", "─".repeat(w)));
-        lines.push(
-          truncateToWidth(
-            `${theme.fg("accent", theme.bold("🔭 只读跟随"))} ${theme.fg("text", followed)} ${theme.fg("dim", "· 不持锁 / 不写盘")}`,
-            w,
-          ),
-        );
-        lines.push(truncateToWidth(theme.fg("muted", status), w));
-        lines.push(theme.fg("dim", "─".repeat(w)));
-
-        const body = transcript(w);
-        const total = body.length;
-        const maxScroll = Math.max(0, total - FOLLOW_LINES);
-        if (scrollBack > maxScroll) scrollBack = maxScroll;
-        const end = Math.max(0, total - scrollBack);
-        const start = Math.max(0, end - FOLLOW_LINES);
-        const view = body.slice(start, end);
-        for (let i = view.length; i < FOLLOW_LINES; i += 1) lines.push("");
-        lines.push(...view);
-
-        lines.push(theme.fg("dim", "─".repeat(w)));
-        const inputLines = editor.render(Math.max(1, w - 2));
-        for (const line of inputLines) lines.push(` ${line}`);
-        const hint = ownerPid
-          ? "Enter 转发给对方 • PgUp/PgDn 翻看 • Esc 退出（只读，不写对方会话）"
-          : "当前无人持有：只能看 • PgUp/PgDn 翻看 • Esc 退出";
-        lines.push(truncateToWidth(theme.fg("dim", hint), w));
-        return lines;
-      };
-
-      const handleInput = (data: string) => {
-        if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
-          finish();
-          return;
-        }
-        if (matchesKey(data, Key.pageUp)) {
-          scrollBack += Math.max(1, Math.floor(FOLLOW_LINES / 2));
-          invalidate();
-          tui.requestRender();
-          return;
-        }
-        if (matchesKey(data, Key.pageDown)) {
-          scrollBack = Math.max(0, scrollBack - Math.max(1, Math.floor(FOLLOW_LINES / 2)));
-          invalidate();
-          tui.requestRender();
-          return;
-        }
-        if (matchesKey(data, Key.end)) {
-          scrollBack = 0;
-          invalidate();
-          tui.requestRender();
-          return;
-        }
-        editor.handleInput(data);
-        invalidate();
-        tui.requestRender();
-      };
-
-      return {
-        render,
-        handleInput,
-        invalidate,
-      };
-    });
+      }),
+    );
   }
-}
-
-function clock(): string {
-  const now = new Date();
-  return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
 }

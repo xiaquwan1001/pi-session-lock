@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CORE_API_VERSION, claim, classify, clearYieldRequest, describeActivity, describeOwner, detectPaseo, lockDirFor, mailboxRoot, peek, readOwner, readPresence, readYieldRequest, release, requestYield, waitForRelease } from "../core.mjs";
+import { CORE_API_VERSION, canonicalSessionPath, claim, classify, clearYieldRequest, describeActivity, describeOwner, detectPaseo, lockDirFor, mailboxRoot, maybePruneLocks, peek, pruneLocks, readOwner, readPresence, readYieldRequest, release, releaseClaimed, requestYield, waitForRelease } from "../core.mjs";
 
 let failures = 0;
 const test = (name, fn) => {
@@ -318,6 +318,78 @@ test("readPresence 认旧别名；PI_MAILBOX_DIR 设了就只认它", () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("owner.sessionFile 存绝对路径（相对路径按 claim 时的 cwd 规范化）", () => {
+  const rel = path.join("proj", "rel.jsonl");
+  fs.mkdirSync(path.join(root, "proj"), { recursive: true });
+  fs.writeFileSync(path.join(root, rel), '{"type":"session"}\n');
+  const cwd = process.cwd();
+  process.chdir(root);
+  try {
+    const res = claim(rel, opts);
+    assert.equal(res.ok, true);
+    const owner = readOwner(res.dir);
+    assert.equal(owner.sessionFile, canonicalSessionPath(path.join(root, rel)));
+    assert.ok(path.isAbsolute(owner.sessionFile));
+    release(res.dir);
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
+test("releaseClaimed：只释放本 module instance claim 的，keepDir 保留当前", () => {
+  const a = path.join(root, "proj", "rc-a.jsonl");
+  const b = path.join(root, "proj", "rc-b.jsonl");
+  fs.writeFileSync(a, "");
+  fs.writeFileSync(b, "");
+  const ra = claim(a, opts);
+  const rb = claim(b, opts);
+  assert.equal(ra.ok && rb.ok, true);
+  const first = releaseClaimed({ keepDir: ra.dir });
+  assert.ok(first.released.includes(rb.dir));
+  assert.equal(fs.existsSync(rb.dir), false);
+  assert.equal(fs.existsSync(ra.dir), true, "keepDir 保留");
+  releaseClaimed();
+  assert.equal(fs.existsSync(ra.dir), false);
+});
+
+test("pruneLocks：回收已死/残缺过久/会话文件已消失，保留活进程与跨主机", () => {
+  const mk = (name, owner, ageMin = 0) => {
+    const file = path.join(root, "proj", `${name}.jsonl`);
+    fs.writeFileSync(file, "");
+    const dir = lockDirFor(file, opts);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (owner) fs.writeFileSync(path.join(dir, "owner.json"), JSON.stringify(owner));
+    if (ageMin) {
+      const t = new Date(Date.now() - ageMin * 60_000);
+      fs.utimesSync(dir, t, t);
+    }
+    return dir;
+  };
+  const dead = mk("dead", foreignOwner(999999));
+  const live = mk("live", foreignOwner(process.pid));
+  const foreignHost = mk("foreignhost", foreignOwner(process.pid, { host: "other-host" }));
+  const emptyFresh = mk("emptyfresh", null, 0);
+  const emptyOld = mk("emptyold", null, 5);
+  const goneFile = mk("gone", { ...foreignOwner(process.pid), sessionFile: path.join(root, "proj", "does-not-exist.jsonl") }, 11);
+
+  const result = pruneLocks(opts);
+  const removed = new Set(result.removed.map((r) => r.dir));
+  assert.ok(removed.has(dead), "pid 消失 → 回收");
+  assert.ok(removed.has(emptyOld), "owner.json 残缺且 >60s → 回收");
+  assert.ok(removed.has(goneFile), "会话文件消失且 >10min → 回收");
+  assert.ok(!removed.has(live), "活进程不碰");
+  assert.ok(!removed.has(foreignHost), "跨主机 fail-open");
+  assert.ok(!removed.has(emptyFresh), "刚建还没写 owner 的不碰（claim 窗口）");
+  assert.equal(fs.existsSync(live), true);
+});
+
+test("maybePruneLocks：进程内限频，第二次直接 skipped", () => {
+  const first = maybePruneLocks({ agentDir, intervalMs: 60_000 });
+  const second = maybePruneLocks({ agentDir, intervalMs: 60_000 });
+  assert.equal(first.skipped, undefined);
+  assert.equal(second.skipped, true);
 });
 
 fs.rmSync(root, { recursive: true, force: true });

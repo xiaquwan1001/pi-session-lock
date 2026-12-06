@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.0 — 2026-12-06
+
+主题：**只留锁 + 孤儿锁回收；只读跟随 / fork 拆成独立包**。
+
+- 拆分：`follow.mjs` + 跟随浮层 + `bin/session-follow` 移到 **`pi-session-follow`**；
+  fork + 重放移到 **`pi-session-fork`**。两者是可复用的库（`dependencies`），
+  `pi-sub-view` 直接复用 follow 的读取面（`readSessionDelta` / `activeBranch`）。
+  扩展保留 `/session-lock-follow`、`/session-lock-fork` 两个兼容命令，行为不变。
+- 孤儿锁回收：
+  - `pruneLocks()` / `maybePruneLocks()`：回收**能证明已死**的锁（boot 变化 / pid 消失 /
+    starttime 对不上 / owner.json 残缺且 >60s / 会话文件已消失且 >10min）；跨主机与活进程不动。
+    `session_start` 限频自动跑一次，新增 `/session-lock-gc` 手动入口。
+  - `releaseClaimed({keepDir})`：按**本 module instance claim 过的目录**批量释放；
+    `session_start` 释放上一会话残留（`/new`、`/resume`、fork、异常 reload），退出时全释放。
+    这修掉了「同一进程换会话后旧锁一直挂着」的历史泄漏。
+- `owner.sessionFile` 改存绝对路径（相对路径按 claim 时 cwd 规范化），诊断/prune 不再受读者 cwd 影响。
+- `classify` / 冻结面语义不变；`CORE_API_VERSION` 仍为 1（新增导出为只增不改）。
+- `test/core.test.mjs` 加 4 项：owner 绝对路径、releaseClaimed、pruneLocks 分类（阴性控制：
+  活进程/跨主机/刚建的残缺锁不回收）、maybePrune 限频；`test/follow.test.mjs` 移到新包。
+
+## 0.6.1 — 2026-12-05
+
+主题：**只读跟随的页面被工具调用占满**（实机反馈：整屏都是 `⏵ bash({…})`，人和正文都看不见）。
+
+- `follow.mjs` 新增导出 `collapseToolRuns(items, {limit})`：一段连续 `tool` 行超过 `limit`（默认 4）
+  时折叠成「首条 + `… 省略 N 条工具调用（bash×9 read×3）` + 末条」，短段一条不折（阴性控制）。
+- 跟随窗口：正文行数改成跟终端高度走（`rows - 9`，至少 6），不再固定 22 行；
+  `PI_SESSION_LOCK_FOLLOW_LINES` 仍可硬钉。工具调用行固定占一行（不再按宽度折成 2–3 行）。
+- 新增 `PI_SESSION_LOCK_FOLLOW_TOOL_RUN`（默认 4，0 = 不折叠）。
+- `test/follow.test.mjs` 增「折叠」一项（含超限/未超限/名字统计三组断言）。
+- 相关（另一仓）：`pi-hub` 改成与 paseo 同一套**按轮持锁**（`agent_settled` 释放、写命令前重认领、
+  只读命令不抢锁），空闲的 hub 不再占着会话；本插件只跟着文档与 `idleYield` 语义对齐，代码未改。
+
 ## 0.6.0 — 2026-12-05
 
 - 新增导出 `CORE_API_VERSION = 1`：给 pi-hub 等进程外消费者的兼容契约（README 列为冻结面）。

@@ -98,6 +98,16 @@ function isAlive(pid) {
 }
 
 const IDENTITY = Symbol.for("pi.session-lock.identity");
+/**
+ * 本 module instance 亲自 claim 过的锁目录。
+ *
+ * 为什么需要它（而不是只按 instanceId 认）：同一个进程里可能有多个会话
+ *（pi 切会话 / 进程内子会话），instanceId 是进程级、无法区分「哪个会话还活着」；
+ * 而 CLAIMED 跟着**模块实例**走，pi 的 /reload 复用同一份 core.mjs 也还在。
+ * 退出/切会话时据此批量释放，避免「上一个实例/上一把锁没人收」。
+ */
+const CLAIMED = new Set();
+const PRUNE_STATE = { at: 0 };
 
 /** 本进程的稳定身份；扩展 reload 时经 globalThis 复用，避免自己把自己判成冲突。 */
 export function identity() {
@@ -147,14 +157,18 @@ export function describeOwner(owner) {
   return `${who}（pid ${owner?.pid ?? "?"}${owner?.idleYield ? "，空闲时会让锁" : ""}）`;
 }
 
+/** 会话文件的规范绝对路径：相对路径按当前 cwd 解析，存在时取 realpath。 */
+export function canonicalSessionPath(sessionFile) {
+  const abs = path.resolve(sessionFile);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
 export function lockDirFor(sessionFile, opts = {}) {
-  const canonical = (() => {
-    try {
-      return fs.realpathSync(sessionFile);
-    } catch {
-      return path.resolve(sessionFile);
-    }
-  })();
+  const canonical = canonicalSessionPath(sessionFile);
   const hash = crypto.createHash("sha256").update(canonical).digest("hex");
   return path.join(resolveAgentDir(opts.agentDir), "session-locks", `${hash}.lock`);
 }
@@ -204,11 +218,12 @@ export function claim(sessionFile, opts = {}) {
         startTicks: readStartTicks(writer),
         source: opts.source ?? "pi-session-lock",
         ...(opts.idleYield ? { idleYield: true } : {}),
-        sessionFile,
+        sessionFile: canonicalSessionPath(sessionFile),
         acquiredAt: new Date().toISOString(),
       };
       if (me.pid !== writer) owner.ownerPid = me.pid; // 代管者（hub）自己，便于排查
       fs.writeFileSync(path.join(dir, "owner.json"), `${JSON.stringify(owner, null, 2)}\n`, { mode: 0o600 });
+      CLAIMED.add(dir);
       return { ok: true, state: "owned", dir, reason: "claimed", owner };
     } catch (error) {
       if (error.code !== "EEXIST") return { ok: false, state: "unknown", dir, reason: String(error) };
@@ -218,7 +233,10 @@ export function claim(sessionFile, opts = {}) {
       return { ok: false, state: "unknown", dir, reason: "owner.json missing or malformed" };
     }
     const verdict = classify(owner);
-    if (verdict.kind === "self") return { ok: true, state: "owned", dir, reason: "already ours", owner };
+    if (verdict.kind === "self") {
+      CLAIMED.add(dir);
+      return { ok: true, state: "owned", dir, reason: "already ours", owner };
+    }
     if (verdict.kind === "unknown") return { ok: false, state: "unknown", dir, reason: verdict.reason, owner };
     if (verdict.kind === "live") {
       return {
@@ -253,15 +271,111 @@ export function peek(sessionFile, opts = {}) {
   return { state: verdict.kind, dir, owner, reason: verdict.reason };
 }
 
-/** 只释放自己持有的锁（按 instanceId 认）。 */
+/**
+ * 只释放自己持有的锁：本 module instance claim 过的（CLAIMED），或 owner 的
+ * instanceId 与本进程一致（兼容 hub 这类外部消费者）。
+ */
 export function release(dir) {
   if (!dir) return;
+  const mine = CLAIMED.has(dir);
+  CLAIMED.delete(dir);
   try {
     const owner = readOwner(dir);
-    if (owner && owner.instanceId === identity().instanceId) fs.rmSync(dir, { recursive: true, force: true });
+    if (mine || (owner && owner.instanceId === identity().instanceId)) fs.rmSync(dir, { recursive: true, force: true });
   } catch {
     /* best effort */
   }
+}
+
+/**
+ * 批量释放本 module instance claim 过的锁（切会话 / 退出时的兜底）。
+ * `keepDir` 保留当前会话那把；不传即全释放。
+ * @param {{keepDir?:string|null}} [opts]
+ * @returns {{released:string[]}}
+ */
+export function releaseClaimed(opts = {}) {
+  const keep = opts.keepDir ?? null;
+  const released = [];
+  for (const dir of [...CLAIMED]) {
+    if (keep && dir === keep) continue;
+    release(dir);
+    released.push(dir);
+  }
+  return { released };
+}
+
+/**
+ * 回收**能证明已死**的锁目录（不会碰活进程的锁）：
+ *   1. owner.json 残缺且目录已存在 > 60s（claim 的 mkdir→写 owner 窗口远小于此）；
+ *   2. classify() = dead（boot 变化 / pid 消失 / starttime 对不上）；
+ *   3. owner.sessionFile 是绝对路径且文件已不存在、锁也超过 10 分钟（会话被删，锁守不住任何东西）。
+ * 跨主机 / owner 残缺但很新 / 活进程一律保留（fail-open）。
+ * @param {{agentDir?:string, now?:number}} [opts]
+ * @returns {{removed:{dir:string,reason:string}[], kept:number, scanned:number}}
+ */
+export function pruneLocks(opts = {}) {
+  const root = path.join(resolveAgentDir(opts.agentDir), "session-locks");
+  const now = opts.now ?? Date.now();
+  const removed = [];
+  let kept = 0;
+  let scanned = 0;
+  let names;
+  try {
+    names = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return { removed, kept, scanned };
+  }
+  for (const entry of names) {
+    if (!entry.isDirectory() || !entry.name.endsWith(".lock")) continue;
+    scanned += 1;
+    const dir = path.join(root, entry.name);
+    if (CLAIMED.has(dir)) {
+      kept += 1;
+      continue;
+    }
+    let ageMs = 0;
+    try {
+      ageMs = now - fs.statSync(dir).mtimeMs;
+    } catch {
+      continue;
+    }
+    const owner = readOwner(dir);
+    let reason = null;
+    if (!owner || typeof owner.pid !== "number") {
+      if (ageMs > 60_000) reason = "owner.json missing or malformed (stale)";
+    } else {
+      const verdict = classify(owner);
+      if (verdict.kind === "dead") reason = verdict.reason;
+      else if (
+        typeof owner.sessionFile === "string" &&
+        path.isAbsolute(owner.sessionFile) &&
+        !fs.existsSync(owner.sessionFile) &&
+        ageMs > 10 * 60_000
+      ) {
+        reason = `session file is gone (${owner.sessionFile})`;
+      }
+    }
+    if (!reason) {
+      kept += 1;
+      continue;
+    }
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      removed.push({ dir, reason });
+    } catch {
+      kept += 1;
+    }
+  }
+  return { removed, kept, scanned };
+}
+
+/** 进程内限频的 prune（默认 5 分钟一次），session_start 之类热路径调用。 */
+export function maybePruneLocks(opts = {}) {
+  const now = Date.now();
+  const intervalMs = opts.intervalMs ?? 5 * 60_000;
+  if (now - PRUNE_STATE.at < intervalMs) return { removed: [], kept: 0, scanned: 0, skipped: true };
+  PRUNE_STATE.at = now;
+  return pruneLocks({ ...opts, now });
 }
 // ---- 让锁请求（idle yield） -------------------------------------------------
 // 场景：长驻但空闲的持有者（TUI 窗口 / paseo agent）挡着另一个真正要写盘的一方。
