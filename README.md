@@ -1,5 +1,8 @@
 # pi-session-lock
 
+> **本仓已归档（2026-12-06）**：源码与 git 历史已并入 monorepo `xiaquwan1001/pi-plugins`（路径 `pi-session-lock/`），本仓只读保留。npm 包仍独立发布：`pi-session-lock`。
+
+
 单会话单写者（advisory）。pi 的 `SessionManager` 没有并发保护：两个进程共写同一个
 `~/.pi/agent/sessions/**/*.jsonl` 会各按内存里的旧 leafId 追加，长出一棵两叉树；
 compaction 的整文件重写还会抹掉对方条目（上游 `#8300`）。
