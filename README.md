@@ -21,6 +21,11 @@ compaction 的整文件重写还会抹掉对方条目（上游 `#8300`）。
 
 `<agentDir>/session-locks/<sha256(realpath(session))>.lock/owner.json`
 
+认领是**原子发布**：先在 `<dir>.tmp.<pid>.<rand>` 里写好 `owner.json`，再 `rename` 成 `<dir>`。
+并发 claimer 因此只会看到「没有锁」或「一把完整的锁」，不会看到「目录在、owner 缺失」的中间态
+（那个中间态会让认领方返回 unknown，而 unknown 是 fail-open ⇒ 双写）。`.tmp.*` 目录不以 `.lock`
+结尾，`peek`/`pruneLocks` 都不会当成锁；发布成功/失败都会被清理。
+
 ```json
 {
   "v": 1, "pid": 1234, "host": "…", "bootId": "…", "startTicks": "…",
@@ -42,7 +47,9 @@ compaction 的整文件重写还会抹掉对方条目（上游 `#8300`）。
 3. 只有**能证明**另一个活进程持锁才判冲突（host + boot_id + pid + starttime），
    跨主机 / owner.json 残缺 / 读不到 `/proc` 一律 fail-open。
 4. 已证死（pid 消失、boot_id 变化、starttime 不匹配=PID 复用）自动回收；回收是**rename 抢占**
-   （`<dir>.reclaim.<pid>.<rand>` 只有一个进程能赢），不会删掉别人刚建好的活锁。
+   （`<dir>.reclaim.<pid>.<rand>` 只有一个进程能赢），不会删掉别人刚建好的活锁；抢到的若是
+   活锁要放回，而目标位已经回来（哪怕只是个空目录）就放弃还原并报 unknown（fail-open）。
+   `owner.json` 缺失且目录已存在 >60s 的历史残骸按已死回收，新鲜的仍报 unknown（可能是别人进行中的认领）。
 5. 策略开关：`PI_SESSION_LOCK_CONFLICT=ask`（默认，弹窗二选一）`| fork`（不问，等让锁后 fork）
    `| follow`（不问，直接只读跟随）`| block`（老语义：冲突直接拦）。`PI_SESSION_LOCK=off` 全关。
 

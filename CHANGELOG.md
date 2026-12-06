@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- 认领改为**原子发布**（2026-12-06 复核 p2-3）：`mkdir(<dir>.tmp.<pid>.<rand>)` → 写 `owner.json`
+  → `rename(tmp, dir)`。旧写法 `mkdir(dir)` + 写 `owner.json` 是两步，并发 claimer 会读到
+  「目录在、owner 缺失」→ 返回 `unknown`，而扩展对 `unknown` 是 fail-open ⇒ 微秒级双写窗口。
+  现在目标位要么不存在（rename 成功），要么是一把完整锁（rename 失败 `EEXIST`/`ENOTEMPTY`）⇒
+  输家拿到的是 `conflict`。`.tmp.*` 不以 `.lock` 结尾，`peek`/`pruneLocks` 不认，且发布完即清理。
+  兜底：`owner.json` 缺失且目录 mtime > 60s 的历史残骸按已死回收（新鲜的仍 fail-open 报 `unknown`）。
+- 回收的**放回路径**加目标位检查（复核 p2-4）：Linux 上 `rename` 到空目录会成功，ABA 场景会把
+  别人刚 `mkdir` 的空锁目录顶掉（对端随后写 `owner.json` 就落进被还原的活锁）⇒ 目标位已存在时
+  放弃还原、返回 `stolen`（`claim` 报 `unknown`，fail-open），活锁归档留在原地当惰性垃圾。
+- 新增 `test/publish-race.test.mjs`（两个子进程 + barrier + 打在写 `owner.json` 上的延迟，5 轮
+  断言恰好一个 `owned` 且输家是 `conflict` 而非 `unknown`）；`test/core.test.mjs` 新增新鲜/过期的
+  「目录在、owner 缺失」两条、`.tmp.*` 不被 `peek`/`prune` 误认、放回路径 `stolen` 回归。
+- `CORE_API_VERSION` 仍为 1，导出面不变。
+
 - `claim()` 的**死锁回收改成 rename 抢占**（审计 §1.3）：`renameSync(dir, <dir>.reclaim.<pid>.<rand>)`
   同一把死锁只有一个进程能赢，赢家删归档后重新 `mkdir` 写 `owner.json`；输家（rename 失败）进下一轮，
   3 次上限与 fail-open 语义不变。rename 之后再复核归档里的 owner —— 若抢到的是别人刚建好的**活锁**

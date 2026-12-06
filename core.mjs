@@ -193,6 +193,18 @@ export function classify(owner) {
   return { kind: "live", reason: `pid ${owner.pid} is alive` };
 }
 
+/** 「目录在、owner.json 缺失」多久才算历史残留（旧版两步发布的残骸），而不是别人进行中的 claim。 */
+const OWNERLESS_STALE_MS = 60_000;
+
+/** 目录自身 mtime 距今多少毫秒；读不到返回 null。 */
+function dirAgeMs(dir, now = Date.now()) {
+  try {
+    return now - fs.statSync(dir).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 原子接管一把**能证明已死**的锁目录（2026-12-06 审计 §1.3）。
  *
@@ -206,14 +218,17 @@ export function classify(owner) {
  *
  * rename 之后还要复核归档里的 owner：readOwner 与 rename 之间仍有一个 ABA 窗口
  *（别的进程可能刚好完成回收并写好自己的**活**锁）。若抢到的不是已死锁，原样 rename
- * 回原位让出，绝不删除活锁。
+ * 回原位让出，绝不删除活锁；目标位已经回来（哪怕只是个空目录）就放弃还原（stolen）。
  *
  * @param {string} dir
+ * @param {{ownerlessStaleMs?:number}} [opts]
+ *   ownerlessStaleMs = 调用方已判「目录在、owner 缺失」陈旧到可回收时传入；归档复核据此把
+ *   「仍然没有 owner.json 且归档目录自己也超过这个时长」按 dead 回收（否则一律 unknown）
  * @returns {{state:"reclaimed"|"retry"|"stolen", reason:string}}
- *   reclaimed = 归档已删，调用方下一轮 mkdir 即得；retry = 没抢到/让出，下一轮再看；
- *   stolen = 抢到的是别人的锁且放不回去（未知态，调用方 fail-open 报 unknown）
+ *   reclaimed = 归档已删，调用方下一轮重试即得；retry = 没抢到/让出，下一轮再看；
+ *   stolen = 抢到的是别人的锁且放不回去 / 目标位已被别人占（未知态，调用方 fail-open 报 unknown）
  */
-function takeOverDeadLock(dir) {
+function takeOverDeadLock(dir, opts = {}) {
   const archived = `${dir}.reclaim.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   try {
     fs.renameSync(dir, archived);
@@ -221,11 +236,18 @@ function takeOverDeadLock(dir) {
     return { state: "retry", reason: `lost takeover race (${error.code ?? error.message})` };
   }
   const racer = readOwner(archived);
-  const verdict =
-    racer && typeof racer.pid === "number"
-      ? classify(racer)
-      : { kind: "unknown", reason: "archived lock has no owner.json" };
+  const age = dirAgeMs(archived);
+  let verdict;
+  if (racer && typeof racer.pid === "number") verdict = classify(racer);
+  else if (opts.ownerlessStaleMs && age !== null && age > opts.ownerlessStaleMs)
+    verdict = { kind: "dead", reason: "owner.json missing (stale)" };
+  else verdict = { kind: "unknown", reason: "archived lock has no owner.json" };
   if (verdict.kind !== "dead") {
+    // 放回只能用 rename，而 Linux 上 rename 到**空目录**是成功（替换）：ABA 场景里别人刚 mkdir
+    // 的空锁目录会被顶掉，对端随后的 writeFileSync(owner.json) 就落进被还原的活锁 ⇒ 双写。
+    // 所以目标位已存在就放弃还原（归档留在原地当惰性垃圾：不以 .lock 结尾，peek/prune 都不认）。
+    if (fs.existsSync(dir))
+      return { state: "stolen", reason: `took over a ${verdict.kind} lock but ${dir} came back (archived at ${archived})` };
     try {
       fs.renameSync(archived, dir);
       return { state: "retry", reason: `took over a ${verdict.kind} lock, put it back` };
@@ -242,7 +264,43 @@ function takeOverDeadLock(dir) {
 }
 
 /**
- * 认领锁（mkdir 的 O_EXCL 语义给出原子 claim）。死锁自动回收后重试。
+ * 原子发布锁目录：先在 `<dir>.tmp.<pid>.<rand>` 里写好 owner.json，再 rename 成 `<dir>`。
+ *
+ * 旧写法 `mkdir(dir)` + `writeFileSync(dir/owner.json)` 是两步：并发 claimer 会读到
+ * 「目录在、owner 缺失」的中间态 → unknown，而扩展对 unknown 是 fail-open ⇒ 微秒级双写窗口。
+ * 现在认领的产物（目录 + owner.json）在 rename 之前就完整，目标位要么不存在（rename 成功），
+ * 要么是一把**完整**的锁（rename 失败 EEXIST/ENOTEMPTY）⇒ 中间态从根上不存在。
+ *
+ * 目标已存在时先 `existsSync` 再 rename：rename 到空目录会成功（替换），不能靠它挡残留目录。
+ * tmp 目录不以 `.lock` 结尾，peek/prune 都不会把它当锁；无论成败都在 finally 里清掉。
+ *
+ * @param {string} dir
+ * @param {object} owner
+ * @returns {{state:"published"|"exists"|"error", reason:string}}
+ */
+function publishLock(dir, owner) {
+  const tmp = `${dir}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+  try {
+    fs.mkdirSync(tmp, { mode: 0o700 });
+    fs.writeFileSync(path.join(tmp, "owner.json"), `${JSON.stringify(owner, null, 2)}\n`, { mode: 0o600 });
+    if (fs.existsSync(dir)) return { state: "exists", reason: "lock directory already exists" };
+    fs.renameSync(tmp, dir);
+    return { state: "published", reason: "published" };
+  } catch (error) {
+    if (error.code === "EEXIST" || error.code === "ENOTEMPTY")
+      return { state: "exists", reason: `lock directory already exists (${error.code})` };
+    return { state: "error", reason: String(error) };
+  } finally {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true }); // 成功 rename 后 tmp 已不存在，force 只兜残留
+    } catch {
+      /* 清不掉只是留个 .tmp.* 垃圾目录，不影响锁 */
+    }
+  }
+}
+
+/**
+ * 认领锁（rename 发布给出原子 claim）。死锁自动回收后重试。
  *
  * @param {string} sessionFile
  * @param {{agentDir?:string, writerPid?:number, source?:string, idleYield?:boolean}} [opts]
@@ -257,48 +315,61 @@ export function claim(sessionFile, opts = {}) {
   const writer = opts.writerPid ?? me.pid;
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    const owner = {
+      ...me,
+      pid: writer,
+      startTicks: readStartTicks(writer),
+      source: opts.source ?? "pi-session-lock",
+      ...(opts.idleYield ? { idleYield: true } : {}),
+      sessionFile: canonicalSessionPath(sessionFile),
+      acquiredAt: new Date().toISOString(),
+    };
+    if (me.pid !== writer) owner.ownerPid = me.pid; // 代管者（hub）自己，便于排查
+    let published;
     try {
       fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
-      fs.mkdirSync(dir, { mode: 0o700 });
-      const owner = {
-        ...me,
-        pid: writer,
-        startTicks: readStartTicks(writer),
-        source: opts.source ?? "pi-session-lock",
-        ...(opts.idleYield ? { idleYield: true } : {}),
-        sessionFile: canonicalSessionPath(sessionFile),
-        acquiredAt: new Date().toISOString(),
-      };
-      if (me.pid !== writer) owner.ownerPid = me.pid; // 代管者（hub）自己，便于排查
-      fs.writeFileSync(path.join(dir, "owner.json"), `${JSON.stringify(owner, null, 2)}\n`, { mode: 0o600 });
+      published = publishLock(dir, owner);
+    } catch (error) {
+      return { ok: false, state: "unknown", dir, reason: String(error) };
+    }
+    if (published.state === "error") return { ok: false, state: "unknown", dir, reason: published.reason };
+    if (published.state === "published") {
       CLAIMED.add(dir);
       return { ok: true, state: "owned", dir, reason: "claimed", owner };
-    } catch (error) {
-      if (error.code !== "EEXIST") return { ok: false, state: "unknown", dir, reason: String(error) };
     }
-    const owner = readOwner(dir);
-    if (!owner && !fs.existsSync(dir)) {
-      // 目录已被别人 rename 走（回收抢占的输家/被回收方刚被接管）→ 下一轮 mkdir 重新竞争，
+    const existing = readOwner(dir);
+    if (!existing && !fs.existsSync(dir)) {
+      // 目录已被别人 rename 走（回收抢占的输家/被回收方刚被接管）→ 下一轮重新竞争，
       // 比直接报 unknown 更贴近事实：此刻没人持有这把锁。
       continue;
     }
-    if (!owner || typeof owner.pid !== "number") {
+    if (!existing || typeof existing.pid !== "number") {
+      // 新发布路径不会留下这种目录；只有旧版两步发布的残骸才会「目录在、owner 缺失」。
+      // 随手就能造出的新鲜残缺目录也可能是别人进行中的 claim ⇒ 仍 fail-open 报 unknown；
+      // 陈旧到不可能是进行中的 claim 才按 dead 回收。
+      const age = dirAgeMs(dir);
+      if (age !== null && age > OWNERLESS_STALE_MS) {
+        const takeover = takeOverDeadLock(dir, { ownerlessStaleMs: OWNERLESS_STALE_MS });
+        if (takeover.state === "stolen") return { ok: false, state: "unknown", dir, reason: takeover.reason };
+        continue;
+      }
       return { ok: false, state: "unknown", dir, reason: "owner.json missing or malformed" };
     }
-    const verdict = classify(owner);
+    const verdict = classify(existing);
     if (verdict.kind === "self") {
       CLAIMED.add(dir);
-      return { ok: true, state: "owned", dir, reason: "already ours", owner };
+      return { ok: true, state: "owned", dir, reason: "already ours", owner: existing };
     }
-    if (verdict.kind === "unknown") return { ok: false, state: "unknown", dir, reason: verdict.reason, owner };
+    if (verdict.kind === "unknown")
+      return { ok: false, state: "unknown", dir, reason: verdict.reason, owner: existing };
     if (verdict.kind === "live") {
       return {
         ok: false,
         state: "conflict",
         dir,
         reason: verdict.reason,
-        owner,
-        warning: `另一个活进程正在用这个会话（${verdict.reason}, ${owner.source || "pi-session-lock"}${owner.idleYield ? "，它空闲时会自动让锁" : ""}, ${owner.sessionFile ?? "?"}）`,
+        owner: existing,
+        warning: `另一个活进程正在用这个会话（${verdict.reason}, ${existing.source || "pi-session-lock"}${existing.idleYield ? "，它空闲时会自动让锁" : ""}, ${existing.sessionFile ?? "?"}）`,
       };
     }
     // dead → rename 抢占回收，然后（赢家/输家都）进下一轮
@@ -356,7 +427,7 @@ export function releaseClaimed(opts = {}) {
 
 /**
  * 回收**能证明已死**的锁目录（不会碰活进程的锁）：
- *   1. owner.json 残缺且目录已存在 > 60s（claim 的 mkdir→写 owner 窗口远小于此）；
+ *   1. owner.json 残缺且目录已存在 > 60s（只有旧版两步发布的残骸会这样）；
  *   2. classify() = dead（boot 变化 / pid 消失 / starttime 对不上）；
  *   3. owner.sessionFile 是绝对路径且文件已不存在、锁也超过 10 分钟（会话被删，锁守不住任何东西）。
  * 跨主机 / owner 残缺但很新 / 活进程一律保留（fail-open）。
@@ -392,7 +463,7 @@ export function pruneLocks(opts = {}) {
     const owner = readOwner(dir);
     let reason = null;
     if (!owner || typeof owner.pid !== "number") {
-      if (ageMs > 60_000) reason = "owner.json missing or malformed (stale)";
+      if (ageMs > OWNERLESS_STALE_MS) reason = "owner.json missing or malformed (stale)";
     } else {
       const verdict = classify(owner);
       if (verdict.kind === "dead") reason = verdict.reason;

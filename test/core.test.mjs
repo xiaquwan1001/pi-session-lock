@@ -354,6 +354,113 @@ test("releaseClaimed：只释放本 module instance claim 的，keepDir 保留�
   assert.equal(fs.existsSync(ra.dir), false);
 });
 
+// ---- p2-3 / p2-4：认领发布的微秒级双写窗口（2026-12-06 复核） -------------------
+// 旧写法 `mkdir(dir)` + `writeFileSync(dir/owner.json)` 是两步：并发 claimer 会看到
+// 「目录在、owner 缺失」→ unknown → 扩展 fail-open ⇒ 两个写者。现在发布是
+// `mkdir(<dir>.tmp.*) + 写 owner.json + rename`，下面把两侧都钉住。
+
+const lockRoot = path.dirname(lockDirFor(sessionFile, opts));
+const lockLeftovers = (marker) => {
+  try {
+    return fs.readdirSync(lockRoot).filter((name) => name.includes(marker));
+  } catch {
+    return [];
+  }
+};
+
+test("owner.json 缺失但新鲜（<60s）⇒ 不判 owned（可能是别人进行中的 claim）", () => {
+  const dir = lockDirFor(sessionFile, opts);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); // 只有目录，没有 owner.json
+  const res = claim(sessionFile, opts);
+  assert.equal(res.ok, false);
+  assert.equal(res.state, "unknown");
+  assert.equal(fs.existsSync(path.join(dir, "owner.json")), false, "不许往别人的目录里写 owner.json");
+  assert.deepEqual(lockLeftovers(".tmp."), [], "拿不到锁时要自清理 .tmp.* 目录");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("owner.json 缺失且过期（>60s）⇒ 按 dead 回收并 owned", () => {
+  const dir = lockDirFor(sessionFile, opts);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stale = new Date(Date.now() - 5 * 60_000);
+  fs.utimesSync(dir, stale, stale); // 旧版两步发布留下的残骸
+  const res = claim(sessionFile, opts);
+  assert.equal(res.ok, true);
+  assert.equal(res.state, "owned");
+  assert.equal(readOwner(dir).pid, process.pid);
+  assert.ok(!fs.readdirSync(lockRoot).some((name) => name.includes(".reclaim.")), "回收完不留 .reclaim 残留");
+  release(res.dir);
+});
+
+test(".tmp.* 发布目录不被 peek/prune 当成锁", () => {
+  const dir = lockDirFor(sessionFile, opts);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(lockRoot, { recursive: true, mode: 0o700 });
+  const tmp = `${dir}.tmp.${process.pid}.deadbeef`;
+  fs.mkdirSync(tmp, { mode: 0o700 });
+  try {
+    assert.equal(peek(sessionFile, opts).state, "none", "peek 只看 .lock 本身");
+    const pruned = pruneLocks(opts);
+    assert.ok(!pruned.removed.some((item) => item.dir === tmp), "prune 只认 .lock 结尾");
+    assert.equal(fs.existsSync(tmp), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// p2-4：ABA 还原（readOwner 与 rename 之间被换成活锁）时，目标位若已被别人 mkdir 出来，
+// 旧写法 rename 到**空目录**会成功 ⇒ 顶掉对端的空锁目录并把活锁还原进去（对端随后写
+// owner.json 就落进这把活锁）。正确行为：放弃还原，返回 stolen（claim 报 unknown，fail-open）。
+test("放回路径：目标位已存在 ⇒ stolen，不覆盖对端的空锁目录", () => {
+  const dir = lockDirFor(sessionFile, opts);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(dir, "owner.json"), JSON.stringify(foreignOwner(999999))); // 能证明已死
+
+  const strayOwner = foreignOwner(1); // 抢进窗口的活锁
+  const realRename = fs.renameSync;
+  const realExists = fs.existsSync;
+  let tookOver = false;
+  let planted = false;
+  fs.renameSync = function renameWithRacingWriter(from, to) {
+    if (!tookOver && path.resolve(String(from)) === path.resolve(dir)) {
+      tookOver = true;
+      // 另一个进程刚好回收完并写好自己的活锁
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.mkdirSync(dir, { mode: 0o700 });
+      fs.writeFileSync(path.join(dir, "owner.json"), JSON.stringify(strayOwner));
+    }
+    return realRename.call(fs, from, to);
+  };
+  fs.existsSync = function existsWithFreshPeer(from, ...rest) {
+    if (tookOver && !planted && path.resolve(String(from)) === path.resolve(dir)) {
+      planted = true; // 对端在还原之前又 mkdir 了一个空锁目录
+      fs.mkdirSync(dir, { mode: 0o700 });
+    }
+    return realExists.call(fs, from, ...rest);
+  };
+  let res;
+  try {
+    res = claim(sessionFile, { ...opts, source: "stolen-test" });
+  } finally {
+    fs.renameSync = realRename;
+    fs.existsSync = realExists;
+  }
+  assert.equal(planted && tookOver, true, "用例前提：ABA 与空锁目录都塞进了窗口");
+  assert.equal(res.ok, false);
+  assert.equal(res.state, "unknown");
+  assert.equal(fs.existsSync(dir), true, "对端的空锁目录不许被顶掉");
+  assert.equal(readOwner(dir), null, "空锁目录里不许出现被还原的 owner.json");
+  const archived = lockLeftovers(".reclaim.").map((name) => path.join(lockRoot, name));
+  assert.equal(archived.length, 1, "活锁归档留在原地当惰性垃圾，不删");
+  assert.equal(readOwner(archived[0]).instanceId, strayOwner.instanceId, "归档里还是那把活锁，没丢");
+  for (const item of archived) fs.rmSync(item, { recursive: true, force: true });
+  if (res.ok) release(res.dir);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("pruneLocks：回收已死/残缺过久/会话文件已消失，保留活进程与跨主机", () => {
   const mk = (name, owner, ageMin = 0) => {
     const file = path.join(root, "proj", `${name}.jsonl`);
