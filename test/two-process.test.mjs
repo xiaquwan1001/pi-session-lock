@@ -6,6 +6,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { requirePi } from "./_e2e.mjs";
+
+requirePi("two-process");
 
 const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-session-lock-2proc-"));
 const sessionId = randomUUID();

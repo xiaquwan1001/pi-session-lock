@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- e2e 用例（paseo/yield/takeover/ask/two-process）新增 `requirePi` 前置：缺 `pi` 或 `~/.pi/agent/sessions` 时退出 77 诚实 SKIP；`test/run.mjs` 把 77 记为 skipped 而非失败。
 - 新增 `.github/workflows/ci.yml`（install + `npm test`）。
 
 ## 0.7.1 — 2026-12-06

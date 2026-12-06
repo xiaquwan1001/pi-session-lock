@@ -17,7 +17,7 @@
   },
   "type": "module",
   "scripts": {
-    "test": "node test/core.test.mjs && node test/paseo.test.mjs && node test/yield.test.mjs && node test/takeover.test.mjs && node test/ask.test.mjs && node test/fork.test.mjs && node test/two-process.test.mjs"
+    "test": "node test/run.mjs"
   },
   "repository": {
     "type": "git",

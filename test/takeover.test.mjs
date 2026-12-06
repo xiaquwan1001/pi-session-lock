@@ -9,6 +9,9 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { peek } from "../core.mjs";
+import { requirePi } from "./_e2e.mjs";
+
+requirePi("takeover");
 
 const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
 const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-session-lock-takeover-"));

@@ -15,6 +15,9 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { claim, readOwner, release } from "../core.mjs";
+import { requirePi } from "./_e2e.mjs";
+
+requirePi("paseo");
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const agentDir = path.join(os.homedir(), ".pi", "agent");
