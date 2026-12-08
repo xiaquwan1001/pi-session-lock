@@ -1,6 +1,6 @@
 # pi-session-lock
 
-> **本仓已归档（2026-12-06）**：源码与 git 历史已并入 monorepo `xiaquwan1001/pi-plugins`（路径 `pi-session-lock/`），本仓只读保留。npm 包仍独立发布：`pi-session-lock`。
+> **本仓已归档（2026-12-06）**：源码与 git 历史曾并入 monorepo `xiaquwan1001/pi-plugins`（路径 `pi-session-lock/`），**该目录已于 2026-12-07 删除**（monorepo commit `d02eb62`），功能由 **`pi-session-integrity`** 取代（`npm i pi-session-integrity`，会话「一个写者」守卫 + 主人指针 + 只读跟随）。本仓只读保留为历史快照，**不再对应任何在维护的源码**；`pi-session-lock@0.7.2`（2026-12-08 起全部版本已 `deprecated`），新项目请勿再依赖。
 
 
 单会话单写者（advisory）。pi 的 `SessionManager` 没有并发保护：两个进程共写同一个
